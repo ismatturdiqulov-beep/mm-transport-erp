@@ -24,8 +24,10 @@ const CRON_SECRET = Deno.env.get('CRON_SECRET');
 const FOLDER = 'app:/angren';
 const PAGE = 1000; // PostgREST отдаёт не больше 1000 строк за запрос — читаем страницами
 // Ключ сортировки для постраничного чтения (стабильный порядок).
-const ORDER_KEY: Record<string, string> = {
-  ak_settings: 'key', ak_members: 'user_id', ak_fx_rates: 'rate_date', ak_counters: 'series', ak_expense_requests: 'expense_id',
+// Полный первичный ключ (для составных — все столбцы), иначе страницы могут пересечься.
+const ORDER_KEY: Record<string, string[]> = {
+  ak_settings: ['key'], ak_members: ['user_id'], ak_fx_rates: ['rate_date'], ak_counters: ['series', 'period'],
+  ak_expense_requests: ['expense_id', 'request_id'], ak_tg_chats: ['chat_id'], ak_tg_users: ['tg_user_id'],
 };
 // ВАЖНО: у новой таблицы без столбца id — добавьте её сюда, иначе бэкап упадёт (сторож предупредит).
 
@@ -68,10 +70,10 @@ async function withRetry<T>(what: string, fn: () => Promise<{ data: T | null; er
 
 async function fetchTable(t: string): Promise<any[]> {
   const rows: any[] = [];
-  const order = ORDER_KEY[t] || 'id';
+  const order = ORDER_KEY[t] || ['id'];
   for (let from = 0; ; from += PAGE) {
     const page = await withRetry<any[]>(`таблица ${t}`, () =>
-      supabase.from(t).select('*').order(order).range(from, from + PAGE - 1) as any);
+      order.reduce((q: any, c) => q.order(c), supabase.from(t).select('*')).range(from, from + PAGE - 1) as any);
     rows.push(...(page || []));
     if (!page || page.length < PAGE) return rows;
   }
