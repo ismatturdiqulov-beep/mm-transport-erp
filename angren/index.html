@@ -761,21 +761,26 @@ RENDER.opening = () => {
   const ed = canEdit() && !locked;
   const op = S.opening.filter((x) => !x.archived);
   const sections = OPENING_KINDS.map((k) => {
-    const list = op.filter((x) => x.kind === k.kind);
+    const all = op.filter((x) => x.kind === k.kind);
+    const list = all.filter((x) => !x.is_correction);
+    const corr = all.filter((x) => x.is_correction).sort((a, b) => (a.corr_date || '').localeCompare(b.corr_date || '') || (a.created_at || '').localeCompare(b.created_at || ''));
     const totals = {};
-    list.forEach((x) => { totals[x.currency] = (totals[x.currency] || 0) + x.amount_minor; });
+    all.forEach((x) => { totals[x.currency] = (totals[x.currency] || 0) + x.amount_minor; });
+    const canCorr = canEdit() && locked;
     const who = (x) => x.wallet_id ? esc((S.wallets.find((w) => w.id === x.wallet_id) || {}).name)
       : x.carrier_id ? esc((carrierById(x.carrier_id) || {}).name) : x.partner_key ? LBL.partner[x.partner_key] : '—';
     return `<div class="card"><h2>${esc(k.title)}</h2><div class="hint" style="margin:-6px 0 10px;">${esc(k.hint)}</div>
-      ${list.length ? `<table><thead><tr><th>Кто / что</th><th class="num">Сумма</th><th>Примечание</th></tr></thead><tbody>
+      ${all.length ? `<table><thead><tr><th>Кто / что</th><th class="num">Сумма</th><th>Примечание</th></tr></thead><tbody>
         ${list.map((x) => `<tr class="${ed ? 'click' : ''}" ${ed ? `onclick="editOpening('${k.kind}','${x.id}')"` : ''}><td>${who(x)}</td><td class="num">${fmtMoney(x.amount_minor, x.currency)}</td><td>${esc(x.note)}</td></tr>`).join('')}
-        <tr><td><b>Итого</b></td><td class="num"><b>${Object.entries(totals).map(([c, s]) => fmtMoney(s, c)).join('<br>')}</b></td><td></td></tr>
+        ${corr.map((x) => `<tr class="${canCorr ? 'click' : ''}" ${canCorr ? `onclick="cancelCorrection('${x.id}')" title="Нажмите, чтобы отменить корректировку"` : ''}><td>✏️ <b>корректировка ${fmtDate(x.corr_date)}</b> — ${who(x)}</td><td class="num">${fmtMoney(x.amount_minor, x.currency)}</td><td>${esc(x.note)}</td></tr>`).join('')}
+        <tr><td><b>Итого${corr.length ? ' (с корректировками)' : ''}</b></td><td class="num"><b>${Object.entries(totals).map(([c, s]) => fmtMoney(s, c)).join('<br>')}</b></td><td></td></tr>
       </tbody></table>` : '<div class="muted" style="font-size:12.5px;">пока ничего не внесено</div>'}
       ${ed ? `<div style="margin-top:10px;"><button class="btn small" onclick="editOpening('${k.kind}')">+ Добавить</button></div>` : ''}
+      ${canCorr ? `<div style="margin-top:10px;"><button class="btn small" onclick="addCorrection('${k.kind}')">✏️ Корректировка</button></div>` : ''}
     </div>`;
   }).join('');
   return `<h1>Стартовые остатки${roBadge()}</h1>
-  <div class="lead">Расчёты в блоке начинаются с нуля. Здесь вносится всё, что есть на дату старта: деньги в кошельках, долги завода и перевозчикам, долг по оформлению и расчёты с партнёрами. Когда всё сверено — нажмите «Зафиксировать»: после этого остатки не меняются, исправления делаются отдельными корректировками.</div>
+  <div class="lead">Расчёты в блоке начинаются с нуля. Здесь вносится всё, что есть на дату старта: деньги в кошельках, долги завода и перевозчикам, долг по оформлению и расчёты с партнёрами. Когда всё сверено — нажмите «Зафиксировать»: после этого остатки не меняются, а исправления вносятся кнопкой «✏️ Корректировка» в нужном разделе (например, всплыла забытая операция до старта). Корректировка — отдельная строка «плюс/минус» с датой и причиной: исходные цифры остаются видны, ничего не стирается, всё пишется в журнал. Операции с датой на или до даты старта вносить нельзя — всё, что было до старта, исправляется только корректировкой.</div>
   <div class="card">
     <div class="toolbar" style="margin:0;">
       <div style="max-width:200px;">${canEdit() && !locked ? `<label style="font-size:11.5px;color:var(--text2);">Дата стартовых остатков</label><input type="date" id="opening-date" value="${esc(o.as_of || '')}" onchange="saveOpeningDate(this.value)">` : `<b>Дата:</b> ${o.as_of ? fmtDate(o.as_of) : 'не указана'}`}</div>
@@ -834,6 +839,46 @@ function saveOpening(kind, id) {
   if (kind === 'carrier_debt') { upd.carrier_id = val('carrier_id'); if (!upd.carrier_id) return toast('Выберите перевозчика', true); }
   if (kind === 'partner_share' || kind === 'partner_help') upd.partner_key = val('partner_key');
   saving(() => saveRow('ak_opening_balances', x, upd));
+}
+function addCorrection(kind) {
+  const k = OPENING_KINDS.find((x) => x.kind === kind);
+  const curs = k.cur || ['UZS', 'USD'];
+  let who = '';
+  if (kind === 'wallet') who = field({ k: 'wallet_id', label: 'Кошелёк', type: 'select', opts: Object.fromEntries(S.wallets.map((w) => [w.id, w.name])), req: true });
+  if (kind === 'carrier_debt') who = field({ k: 'carrier_id', label: 'Перевозчик', type: 'select', opts: carrierOpts(), req: true });
+  if (kind === 'partner_share' || kind === 'partner_help') who = field({ k: 'partner_key', label: 'Партнёр', type: 'select', opts: LBL.partner, req: true });
+  openModal(`<h3>✏️ Корректировка: ${esc(k.title)}</h3>
+  <div class="hint" style="margin:-8px 0 12px;">Добавляется к зафиксированному остатку, исходная цифра не меняется. <b>Плюс</b> — остаток больше, <b>минус</b> — меньше. ${esc(k.hint)}</div>
+  <div class="grid2">
+    ${who}
+    ${field({ k: 'amount', label: 'Сумма корректировки (+ или −)', type: 'money', req: true, hint: 'Например −2 500 000, если до старта забыли платёж перевозчику.' })}
+    ${kind === 'wallet' ? '' : field({ k: 'currency', label: 'Валюта', type: 'select', opts: Object.fromEntries(curs.map((c) => [c, c === 'UZS' ? 'сумы' : 'доллары ($)'])), val: curs[0] })}
+    ${field({ k: 'corr_date', label: 'Дата корректировки', type: 'date', val: new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tashkent' }), req: true })}
+    ${field({ k: 'note', label: 'Причина (обязательно)', type: 'textarea', full: true, req: true, hint: 'Что за операция и откуда узнали: например, «забытая оплата МЕГАТРАНС 25.11, нашли в выписке банка».' })}
+  </div>
+  ${modalActions(`saveCorrection('${kind}')`)}`);
+}
+async function saveCorrection(kind) {
+  const amount = parseMoney(val('amount'));
+  if (Number.isNaN(amount) || !amount) return toast('Сумма — число со знаком, например −2 500 000', true);
+  const note = (val('note') || '').trim();
+  if (!note) return toast('Напишите причину корректировки', true);
+  const row = { kind, amount_minor: amount, note, is_correction: true, corr_date: val('corr_date') };
+  if (!row.corr_date) return toast('Укажите дату', true);
+  if (kind === 'wallet') { row.wallet_id = val('wallet_id'); if (!row.wallet_id) return toast('Выберите кошелёк', true); row.currency = S.wallets.find((w) => w.id === row.wallet_id).currency; }
+  else row.currency = val('currency');
+  if (kind === 'carrier_debt') { row.carrier_id = val('carrier_id'); if (!row.carrier_id) return toast('Выберите перевозчика', true); }
+  if (kind === 'partner_share' || kind === 'partner_help') row.partner_key = val('partner_key');
+  if (!confirm(`Внести корректировку ${fmtMoney(amount, row.currency)}? Её нельзя будет изменить — только отменить с причиной.`)) return;
+  try { await dbRun(sb.from('ak_opening_balances').insert(row), note); closeModal(); await reload(); toast('Корректировка внесена'); }
+  catch (e) { toast(humanError(e), true); }
+}
+async function cancelCorrection(id) {
+  const x = S.opening.find((r) => r.id === id);
+  const reason = prompt(`Отменить корректировку ${fmtMoney(x.amount_minor, x.currency)} от ${fmtDate(x.corr_date)}?\nНапишите причину (запишется в журнал):`);
+  if (!reason) return;
+  try { await dbRun(sb.from('ak_opening_balances').update({ archived: true }).eq('id', id), reason); await reload(); toast('Корректировка отменена'); }
+  catch (e) { toast(humanError(e), true); }
 }
 async function archiveOpening(id) {
   const reason = prompt('Почему убираете эту строку? (запишется в журнал)');
