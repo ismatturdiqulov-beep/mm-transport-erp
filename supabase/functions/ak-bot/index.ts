@@ -39,7 +39,7 @@ const json = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: 
 // Тестовый режим (решение владельца 2026-11-26): пока Исмат не разрешит работать по-
 // настоящему, каждое сообщение бота начинается с пометки «ТЕСТ». Переключатель —
 // ak_settings 'bot'.test_mode, меняет владелец на сайте.
-const TEST_BANNER = '🧪 <b>ТЕСТ — реальные остатки ещё не введены</b>\n\n';
+const TEST_BANNER = '🧪 <b>ПРОБНЫЙ ПЕРИОД — сверяем с Excel, цифры предварительные</b>\n\n';
 let testModeCache: { v: boolean; at: number } | null = null;
 async function testMode(): Promise<boolean> {
   if (testModeCache && Date.now() - testModeCache.at < 30000) return testModeCache.v;
@@ -792,7 +792,7 @@ async function sendPdf(chatId: number, bytes: Uint8Array, filename: string, capt
   if (DRY) { DRY.push({ method: 'sendDocument', filename, caption, bytes: bytes.length, pdf: new TextDecoder().decode(bytes.slice(0, 5)) }); return; }
   const fd = new FormData();
   fd.append('chat_id', String(chatId));
-  fd.append('caption', (await testMode() ? '🧪 ТЕСТ — реальные остатки ещё не введены\n' : '') + caption);
+  fd.append('caption', (await testMode() ? '🧪 ПРОБНЫЙ ПЕРИОД — сверяем с Excel, цифры предварительные\n' : '') + caption);
   fd.append('document', new Blob([bytes], { type: 'application/pdf' }), filename);
   fd.append('reply_markup', JSON.stringify(MENU));   // вернуть меню (после поиска его заменял запрос ответа)
   const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, { method: 'POST', body: fd });
