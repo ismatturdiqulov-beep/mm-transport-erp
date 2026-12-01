@@ -686,7 +686,7 @@ async function cmdReport(chatId: number) {
     `🏭 Завод должен нам: <b>${money(Number(s.factory_debt_uzs || 0), 'UZS')}</b>\n` +
     `🚚 Мы должны перевозчикам: <b>${money(Number(s.carriers_debt_uzs || 0), 'UZS')}</b>${owe ? `\n↩️ Перевозчики должны нам: ${money(owe, 'UZS')}` : ''}\n` +
     `📑 Должны заводу за оформление: <b>${money(Number(s.oformlenie_debt_usd || 0), 'USD')}</b>\n\n` +
-    `⏰ К оплате сегодня и просрочено: ${p.nowCnt ? `<b>${money(p.now, 'UZS')}</b> (${p.nowCnt} рейс.)` : 'нет'}${p.soon ? ` · на неделе ещё ${money(p.soon, 'UZS')}` : ''}\n` +
+    `⏰ К оплате сегодня и просрочено: ${p.now ? `<b>${money(p.now, 'UZS')}</b> (${p.nowCnt ? p.nowCnt + ' рейс.' : ''}${p.nowCnt && p.oldSum ? ' + ' : ''}${p.oldSum ? 'старые долги' : ''})` : 'нет'}${p.soon ? ` · на неделе ещё ${money(p.soon, 'UZS')}` : ''}\n` +
     gapLines(p) +
     (open ? `\n\n❓ Ждут подтверждения: ${open} — команда /voprosy` : '');
   await tg('sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', reply_markup: MENU });
@@ -897,6 +897,7 @@ async function cashPlan() {
   const C = Object.fromEntries((carriers || []).map((c: any) => [c.id, c]));
   const D = Object.fromEntries((calc || []).map((c: any) => [c.trip_id, c]));
   let now = 0, nowCnt = 0, soon = 0, out30 = 0;
+  const tripDebt: Record<string, number> = {};
   for (const l of lots || []) {
     const r = R[l.request_id] || {};
     if (r.status === 'cancelled') continue;
@@ -909,19 +910,34 @@ async function cashPlan() {
       : (l.status === 'delivered' ? l.delivered_on : null);
     const due = base ? addWorkdays(base, days) : null;
     const v = Number(d.debt_uzs || 0);
+    tripDebt[l.carrier_id] = (tripDebt[l.carrier_id] || 0) + v;
     if (due && due <= t) { now += v; nowCnt++; } else if (due && due <= week) soon += v;
     if (!due || due <= month) out30 += v;
   }
   // поступления от завода: полученное засчитывается в самые старые заявки
   // сначала поступления гасят стартовый долг завода (как на сайте и в ak_partners_core)
   const { data: ofd } = await db.from('ak_opening_balances').select('amount_minor').eq('kind', 'factory_debt').eq('archived', false);
-  let received = Math.max(0, Number(s?.factory_received_uzs || 0) - (ofd || []).reduce((a: number, o: any) => a + Number(o.amount_minor || 0), 0)), in30 = 0;
+  const openFactory = (ofd || []).reduce((a: number, o: any) => a + Number(o.amount_minor || 0), 0);
+  let received = Math.max(0, Number(s?.factory_received_uzs || 0) - openFactory), in30 = 0;
+  // старый долг завода — по плану Исмата (как на сайте): полученное гасит самые ранние строки
+  const { data: fp } = await db.from('ak_settings').select('value').eq('key', 'factory_plan').maybeSingle();
+  let gotOld = Math.min(openFactory, Number(s?.factory_received_uzs || 0)), capOld = openFactory - gotOld;
+  for (const p of ((fp?.value?.items || []) as any[]).slice().sort((a, b) => a.date < b.date ? -1 : 1)) {
+    const take = Math.min(Number(p.amount_minor || 0), gotOld); gotOld -= take;
+    const rest = Math.min(Number(p.amount_minor || 0) - take, capOld); capOld -= rest;
+    if (rest > 0 && p.date <= month) in30 += rest;
+  }
+  // старые долги перевозчикам (из стартовых остатков, без рейсов) — «к оплате сейчас»
+  const { data: cc } = await db.from('ak_carrier_calc').select('carrier_id, debt_uzs');
+  let oldSum = 0;
+  for (const c of cc || []) { const r = Number(c.debt_uzs || 0) - (tripDebt[c.carrier_id] || 0); if (r > 0) oldSum += r; }
+  now += oldSum; out30 += oldSum;
   const FU = Object.fromEntries((rc || []).map((x: any) => [x.request_id, Number(x.factory_uzs || 0)]));
   for (const r of (reqs || []).filter((r: any) => r.status === 'issued').sort((a: any, b: any) => a.loading_date < b.loading_date ? -1 : 1)) {
     const total = FU[r.id] || 0, cover = Math.min(total, received); received -= cover;
     if (total - cover > 0 && addWorkdays(r.issued_on || r.loading_date, r.payment_days || 90) <= month) in30 += total - cover;
   }
-  return { cashNow, in30, out30, gap: cashNow + in30 - out30, now, nowCnt, soon };
+  return { cashNow, in30, out30, gap: cashNow + in30 - out30, now, nowCnt, soon, oldSum };
 }
 function gapLines(p: any) {
   return `💧 <b>Кассовый разрыв за месяц: ${p.gap < 0 ? '🔴 ' : '🟢 '}${money(p.gap, 'UZS')}</b>\n` +
@@ -1140,7 +1156,7 @@ async function eveningReport(groupId: number) {
   const text = `🌙 <b>Итоги дня ${dmy(t)}</b>\n\n<b>Движение денег сегодня</b>\n${dayLines.join('\n') || '• не было'}\n\n<b>Кошельки</b>\n${wl.join('\n')}\n\n` +
     `🏭 Завод должен нам: ${money(Number(s?.factory_debt_uzs || 0), 'UZS')}\n🚚 Мы должны перевозчикам: ${money(Number(s?.carriers_debt_uzs || 0), 'UZS')}\n` +
     `📑 Оформление заводу: ${money(Number(s?.oformlenie_debt_usd || 0), 'USD')}\n` +
-    `⏰ К оплате перевозчикам сегодня и просрочено: ${p.nowCnt ? `${money(p.now, 'UZS')} (${p.nowCnt} рейс.)` : 'нет'}${p.soon ? ` · на неделе ещё ${money(p.soon, 'UZS')}` : ''}
+    `⏰ К оплате перевозчикам сегодня и просрочено: ${p.now ? `${money(p.now, 'UZS')} (${p.nowCnt ? p.nowCnt + ' рейс.' : ''}${p.nowCnt && p.oldSum ? ' + ' : ''}${p.oldSum ? 'старые долги' : ''})` : 'нет'}${p.soon ? ` · на неделе ещё ${money(p.soon, 'UZS')}` : ''}
 ` + gapLines(p) +
     ((open || botPend) ? `\n\n❓ Ждут подтверждения: ${open || 0} в боте${botPend ? `, ${botPend} заявок — одобрение на сайте` : ''}. Подробно — кнопка «❓ Вопросы».` : '');
   for (const tgt of targets) await tg('sendMessage', { chat_id: tgt.chat_id, parse_mode: 'HTML', text, reply_markup: MENU });

@@ -476,7 +476,7 @@ RENDER.overview = () => {
   <div class="card"><h2>Главные цифры</h2><div class="stat-grid fill" style="margin-bottom:0;">
     <div class="stat click" onclick="go('calc')"><div class="sl">Завод должен MM</div><div class="sv">${fmtMoney(all.factory_debt_uzs, 'UZS')}</div><div class="ss">Расчёты и долги →</div></div>
     <div class="stat click" onclick="go('calc')"><div class="sl">MM должна перевозчикам</div><div class="sv">${fmtMoney(all.carriers_debt_uzs, 'UZS')}</div><div class="ss">оформление заводу: ${fmtMoney(all.oformlenie_debt_usd, 'USD')}</div></div>
-    <div class="stat click" onclick="go('topay')"><div class="sl">К оплате сегодня и просрочено</div><div class="sv"${pp.now.length ? ' style="color:var(--red);"' : ''}>${fmtMoney(pp.sumUzs(pp.now), 'UZS')}</div><div class="ss">${pp.now.length} рейс(ов) · на неделе ещё ${fmtMoney(pp.sumUzs(pp.soon), 'UZS')}</div></div>
+    <div class="stat click" onclick="go('topay')"><div class="sl">К оплате сегодня и просрочено</div><div class="sv"${pp.now.length || pp.oldSum ? ' style="color:var(--red);"' : ''}>${fmtMoney(pp.sumUzs(pp.now) + pp.oldSum, 'UZS')}</div><div class="ss">${pp.now.length} рейс(ов)${pp.oldSum ? ' + старые долги' : ''} · на неделе ещё ${fmtMoney(pp.sumUzs(pp.soon), 'UZS')}</div></div>
     <div class="stat click" onclick="go('topay')"><div class="sl">Кассовый разрыв за месяц</div><div class="sv" style="color:${pp.gap < 0 ? 'var(--red)' : 'var(--green)'};">${fmtMoney(pp.gap, 'UZS')}</div><div class="ss">хватит ли денег на перевозчиков →</div></div>
   </div></div>
   <div class="stat-grid fill">
@@ -948,6 +948,11 @@ function payTrip(id) {
   const t = tripById(id);
   const d = tripPayDefaults(t);
   openOp('carrier_payment', { trip_id: t.id, carrier_id: t.carrier_id, from_wallet: d.from_wallet, amount: d.amount });
+}
+// оплата старого долга перевозчику (из стартовых остатков) — платёж без привязки к рейсу
+function payCarrier(cid) {
+  const old = (payPlan().old.find((x) => x.c.carrier_id === cid) || {}).rest;
+  openOp('carrier_payment', { carrier_id: cid, from_wallet: 'rs', amount: old || undefined });
 }
 const fmtMulti = (o) => Object.entries(o).filter(([, v]) => v).map(([c, v]) => fmtMoney(v, c)).join(' + ') || '';
 const STATUS_REQ = { draft: ['amber', 'черновик'], issued: ['green', 'выпущена'], cancelled: ['', 'отменена'] };
@@ -2064,19 +2069,39 @@ function payPlan() {
 
   // поступления от завода: распределяем полученное по заявкам от старых к новым
   // поступления сначала гасят стартовый долг завода (как в ak_partners_core, миграция 0077)
-  let received = Math.max(0, N(S.sumAll.factory_received_uzs) - S.opening.filter((o) => !o.archived && o.kind === 'factory_debt').reduce((a, o) => a + N(o.amount_minor), 0));
+  const openFactory = S.opening.filter((o) => !o.archived && o.kind === 'factory_debt').reduce((a, o) => a + N(o.amount_minor), 0);
+  let received = Math.max(0, N(S.sumAll.factory_received_uzs) - openFactory);
   const reqs = S.requests.filter((r) => r.status === 'issued').sort((a, b) => a.loading_date < b.loading_date ? -1 : 1)
     .map((r) => { const c = S.reqCalcBy.get(r.id) || {}; const total = N(c.factory_uzs); const cover = Math.min(total, received); received -= cover;
       const start = r.issued_on || r.loading_date;
       return { r, c, rest: total - cover, due: addWorkdays(start, r.payment_days || 90) }; }).filter((x) => x.rest > 0);
-  const in30 = reqs.filter((x) => x.due <= addWorkdays(today, 22)).reduce((a, x) => a + x.rest, 0);
-  const out30 = items.filter((x) => !x.due || x.due <= addWorkdays(today, 22)).reduce((a, x) => a + N(x.rem.uzs), 0);
+  // старые долги перевозчикам (на дату старта, без рейсов): долг фирмы минус неоплаченные рейсы — считаем «к оплате сейчас»
+  const tripDebt = {};
+  items.forEach((x) => { tripDebt[x.t.carrier_id] = (tripDebt[x.t.carrier_id] || 0) + N(x.rem.uzs); });
+  const old = S.carrierCalc.map((c) => ({ c, rest: N(c.debt_uzs) - (tripDebt[c.carrier_id] || 0) })).filter((x) => x.rest > 0)
+    .sort((a, b) => b.rest - a.rest);
+  const oldSum = old.reduce((a, x) => a + x.rest, 0);
+  // старый долг завода: когда ждём — по плану Исмата (ak_settings 'factory_plan'); полученное гасит самые ранние строки
+  let gotOld = Math.min(openFactory, N(S.sumAll.factory_received_uzs)), capOld = openFactory - gotOld;
+  const plan = ((S.settings.factory_plan || {}).items || []).slice().sort((a, b) => a.date < b.date ? -1 : 1)
+    .map((p) => { const take = Math.min(N(p.amount_minor), gotOld); gotOld -= take; const rest = Math.min(N(p.amount_minor) - take, capOld); capOld -= rest; return { ...p, rest }; })
+    .filter((p) => p.rest > 0);
+  const in30 = reqs.filter((x) => x.due <= addWorkdays(today, 22)).reduce((a, x) => a + x.rest, 0)
+    + plan.filter((p) => p.date <= addWorkdays(today, 22)).reduce((a, p) => a + p.rest, 0);
+  const out30 = items.filter((x) => !x.due || x.due <= addWorkdays(today, 22)).reduce((a, x) => a + N(x.rem.uzs), 0) + oldSum;
   const rate = N((rateOn(today) || {}).usd_uzs);
   const cashNow = S.balances.reduce((a, b) => a + (b.currency === 'USD' ? Math.round(N(b.balance_minor) * rate) : N(b.balance_minor)), 0);
-  return { today, now, soon, later, sumUzs, reqs, in30, out30, cashNow, gap: cashNow + in30 - out30 };
+  return { today, now, soon, later, sumUzs, reqs, in30, out30, cashNow, gap: cashNow + in30 - out30, old, oldSum, plan, openFactory, openFactoryRest: openFactory - Math.min(openFactory, N(S.sumAll.factory_received_uzs)) };
 }
 RENDER.topay = () => {
-  const { today, now, soon, later, sumUzs, reqs, in30, out30, cashNow } = payPlan();
+  const { today, now, soon, later, sumUzs, reqs, in30, out30, cashNow, old, oldSum, plan, openFactory, openFactoryRest } = payPlan();
+  const oldTbl = old.length ? `<h2 style="margin-top:14px;">Старые долги на дату старта</h2><table><thead><tr><th>Перевозчик</th><th class="num">Остаток</th><th></th></tr></thead><tbody>
+    ${old.map(({ c, rest }) => `<tr><td>${esc(c.name)}</td><td class="num">${fmtMoney(rest, 'UZS')}</td><td>${canEdit() ? `<button class="btn small primary" onclick="payCarrier('${c.carrier_id}')">Оплатить</button>` : ''}</td></tr>`).join('')}
+    </tbody></table><div class="hint">Долг перевозчику из стартовых остатков (без рейсов). Срока нет — считается «к оплате сейчас». Для долларовых — по курсу ЦБ.</div>` : '';
+  const planTbl = openFactory ? `<h2 style="margin-top:14px;">Старый долг завода (на дату старта)</h2>
+    <div class="hint" style="margin:-6px 0 8px;">Осталось получить ${fmtMoney(openFactoryRest, 'UZS')}. Срока у старого долга нет — укажите, сколько и к какой дате ждёте; в кассовый разрыв идёт только то, что ждём в ближайший месяц.</div>
+    ${plan.length ? `<table><thead><tr><th>Ожидаю до</th><th>Примечание</th><th class="num">Сумма</th></tr></thead><tbody>${plan.map((p) => `<tr><td>${fmtDate(p.date)}${p.date < today ? ' <span class="tag red">срок прошёл</span>' : ''}</td><td>${esc(p.note || '')}</td><td class="num">${fmtMoney(p.rest, 'UZS')}</td></tr>`).join('')}</tbody></table>` : '<div class="muted" style="font-size:12.5px;">план не указан — в кассовом разрыве от старого долга завода 0</div>'}
+    ${canEdit() ? '<div style="margin-top:8px;"><button class="btn small" onclick="editFactoryPlan()">Указать, когда жду</button></div>' : ''}` : '';
   const tbl = (arr) => arr.length ? `<table><thead><tr><th>Срок</th><th>Перевозчик</th><th>Рейс</th><th>Как</th><th class="num">Остаток</th><th></th></tr></thead><tbody>
     ${arr.map(({ t, rem, due }) => { const r = reqById(t.request_id); return `<tr class="click" onclick="editTrip('${t.id}')"><td>${due ? fmtDate(due) : '<span class="muted">после ' + (t.pay_timing === 'after_delivery' ? 'доставки' : 'погрузки') + '</span>'}${due && due < today ? ' <span class="tag red">просрочено</span>' : ''}</td>
       <td>${esc((carrierById(t.carrier_id) || {}).name)}</td><td>${esc(reqTitle(r))}<div class="muted mono">${esc(plates(t))}</div></td><td>${LBL.pay_method[t.pay_method || 'transfer']}</td>
@@ -2084,18 +2109,42 @@ RENDER.topay = () => {
   return `<h1>К оплате и поступления${roBadge()}</h1>
   <div class="lead">Сроки оплаты перевозчикам — по условиям рейса (или перевозчика по умолчанию), в рабочих днях. Поступления от завода — 90 рабочих дней с подписи заявки; завод иногда платит раньше. Праздники пока не учитываются.</div>
   <div class="stat-grid fill">
-    <div class="stat"><div class="sl">К оплате сегодня и просрочено</div><div class="sv">${fmtMoney(sumUzs(now), 'UZS')}</div><div class="ss">${now.length} рейс(ов)</div></div>
+    <div class="stat"><div class="sl">К оплате сегодня и просрочено</div><div class="sv">${fmtMoney(sumUzs(now) + oldSum, 'UZS')}</div><div class="ss">${now.length} рейс(ов)${oldSum ? ` + старые долги ${fmtMoney(oldSum, 'UZS')}` : ''}</div></div>
     <div class="stat"><div class="sl">На этой неделе</div><div class="sv">${fmtMoney(sumUzs(soon), 'UZS')}</div><div class="ss">${soon.length} рейс(ов)</div></div>
     <div class="stat"><div class="sl">Кассовый разрыв за месяц</div><div class="sv" style="color:${cashNow + in30 - out30 < 0 ? 'var(--red)' : 'var(--green)'};">${fmtMoney(cashNow + in30 - out30, 'UZS')}</div><div class="ss">деньги ${fmtMoney(cashNow, 'UZS')} + от завода ${fmtMoney(in30, 'UZS')} − перевозчикам ${fmtMoney(out30, 'UZS')}</div></div>
   </div>
-  <div class="card"><h2>Сегодня и просрочено</h2>${tbl(now)}</div>
+  <div class="card"><h2>Сегодня и просрочено</h2>${tbl(now)}${oldTbl}</div>
   <div class="card"><h2>На неделю вперёд</h2>${tbl(soon)}</div>
   <div class="card"><h2>Позже / срок ещё не наступил</h2>${tbl(later)}</div>
   <div class="card"><h2>Ожидаемые поступления от завода</h2>
     ${reqs.length ? `<table><thead><tr><th>Ожидается до</th><th>Заявка</th><th class="num">Осталось получить</th></tr></thead><tbody>
       ${reqs.map((x) => `<tr class="click" onclick="editRequest('${x.r.id}')"><td>${fmtDate(x.due)}${x.due < today ? ' <span class="tag red">срок прошёл</span>' : ''}</td><td>${esc(reqTitle(x.r))}</td><td class="num">${fmtMoney(x.rest, 'UZS')}</td></tr>`).join('')}
-    </tbody></table><div class="hint">Поступившие деньги засчитываются в самые старые заявки.</div>` : '<div class="muted" style="font-size:12.5px;">всё получено</div>'}</div>`;
+    </tbody></table><div class="hint">Поступившие деньги сначала гасят старый долг завода, потом — самые старые заявки.</div>` : '<div class="muted" style="font-size:12.5px;">по новым заявкам всё получено</div>'}${planTbl}</div>`;
 };
+function editFactoryPlan() {
+  const items = ((S.settings.factory_plan || {}).items || []);
+  const rows = [...items, {}, {}, {}].slice(0, Math.max(items.length + 2, 4));
+  openModal(`<h3>Старый долг завода — когда жду</h3>
+  <div class="hint" style="margin:-8px 0 12px;">Это только прогноз для кассового разрыва, на долги и прибыль не влияет. Пустые строки не сохраняются. Поступления от завода автоматически засчитываются в самые ранние строки.</div>
+  ${rows.map((p, i) => `<div class="grid2" style="grid-template-columns:150px 170px 1fr;">
+    ${field({ k: 'pd' + i, label: i ? '' : 'Жду до', type: 'date', val: p.date || '' })}
+    ${field({ k: 'pa' + i, label: i ? '' : 'Сумма, сум', type: 'money', val: p.amount_minor ? minorToInput(p.amount_minor) : '' })}
+    ${field({ k: 'pn' + i, label: i ? '' : 'Примечание', val: p.note || '' })}</div>`).join('')}
+  ${modalActions(`saveFactoryPlan(${rows.length})`)}`);
+}
+async function saveFactoryPlan(n) {
+  const items = [];
+  for (let i = 0; i < n; i++) {
+    const date = val('pd' + i), a = val('pa' + i);
+    if (!date && !a) continue;
+    const amount = parseMoney(a);
+    if (!date || Number.isNaN(amount) || amount <= 0) return toast(`Строка ${i + 1}: нужны дата и сумма больше нуля`, true);
+    items.push({ date, amount_minor: amount, note: valOrNull('pn' + i) });
+  }
+  try { await saveSetting('factory_plan', { items }); closeModal(); await reload(); toast('План сохранён'); }
+  catch (e) { toast(humanError(e), true); }
+}
+
 
 // ================= PDF-ЗАЯВКИ =================
 // pdfmake (шрифт Roboto с кириллицей) грузится при первом нажатии.
