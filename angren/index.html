@@ -753,7 +753,7 @@ const OPENING_KINDS = [
   { kind: 'carrier_debt', title: 'Долги перед перевозчиками', hint: 'Плюс — MM должна перевозчику. Минус — перевозчик должен MM (аванс, переплата, удержание).' },
   { kind: 'oformlenie_debt', title: 'Долг по оформлению заводу', hint: 'Сколько оформления MM ещё должна заводу.', cur: ['USD', 'UZS'] },
   { kind: 'partner_share', title: 'Расчёт с партнёрами по доле', hint: 'Плюс — проект должен партнёру его долю. Минус — партнёр взял больше своей доли (аванс).' },
-  { kind: 'partner_help', title: 'Финансовая помощь партнёров', hint: 'Сколько проект должен вернуть партнёру за расходы, оплаченные им лично. В валюте внесения.' },
+  { kind: 'partner_help', title: 'Финансовая помощь партнёров', hint: 'Плюс — проект должен вернуть партнёру (расходы, оплаченные им лично). Минус — партнёр взял деньги проекта в долг и вернёт их (возврат — операцией «Взнос партнёра / возврат долга»). В валюте.' },
 ];
 RENDER.opening = () => {
   const o = S.settings.opening || {};
@@ -1422,7 +1422,7 @@ const MV_KIND = {
   factory_income: 'Поступление от завода', carrier_payment: 'Оплата перевозчику', cash_withdrawal: 'Снятие наличных по чеку',
   transfer: 'Перевод / обмен', handover: 'Передача наличных', oformlenie_payment: 'Оплата оформления',
   expense: 'Расход', partner_withdrawal: 'Изъятие партнёра', help_return: 'Возврат фин. помощи',
-  income_other: 'Прочее поступление', reversal: 'Отмена записи',
+  income_other: 'Прочее поступление', reversal: 'Отмена записи', partner_deposit: 'Взнос партнёра / возврат долга',
 };
 const LOSS_KIND = {
   payment_order_fee: 'комиссия за поручение', cash_withdrawal_fee: 'комиссия за снятие', bank_fee: 'комиссия банка',
@@ -1439,6 +1439,7 @@ const OPS = [
   { id: 'oformlenie_payment', title: 'Оплата оформления заводу', hint: 'По международным заявкам.' },
   { id: 'partner_withdrawal', title: 'Изъятие партнёра (в счёт доли)', hint: 'Не расход и не уменьшает прибыль.' },
   { id: 'help_return', title: 'Возврат финансовой помощи', hint: 'Партнёр раньше оплатил расход лично — возвращаем.' },
+  { id: 'partner_deposit', title: 'Взнос партнёра / возврат долга', hint: 'Партнёр кладёт свои деньги в проект или возвращает взятое в долг. Не доход: уменьшает долг партнёра перед проектом, а сверх него — проект должен партнёру (как фин. помощь).' },
   { id: 'income_other', title: 'Прочее поступление', hint: 'Любой другой приход в кошелёк.' },
   { id: 'expense', title: 'Расход (грузчики, брокер, нотариус, логист…)', hint: 'Откроется форма расхода.' },
 ];
@@ -1542,6 +1543,11 @@ function openOp(op, preset = {}) {
     case 'help_return':
       F.push(field({ k: 'partner_key', label: 'Партнёр', type: 'select', opts: LBL.partner }),
         field({ k: 'from_wallet', label: 'Откуда', type: 'select', opts: walletOpts() }),
+        field({ k: 'amount_in', label: 'Сумма (в валюте кошелька)', type: 'money', req: true }));
+      break;
+    case 'partner_deposit':
+      F.push(field({ k: 'partner_key', label: 'Партнёр', type: 'select', opts: LBL.partner }),
+        field({ k: 'to_wallet', label: 'Куда', type: 'select', opts: walletOpts(), val: 'rs' }),
         field({ k: 'amount_in', label: 'Сумма (в валюте кошелька)', type: 'money', req: true }));
       break;
     case 'income_other':
@@ -1971,7 +1977,7 @@ function safeToTake() {
   const taxReserve = N((S.periodSum && S.calcPeriod === 'quarter' ? S.periodSum : S.sumAll).tax_estimate_uzs);
   const fixed = (S.settings.fixed_costs || []).reduce((a, fc) => a + (fc.currency === 'USD' ? Math.round(N(fc.amount) * rate) : N(fc.amount)), 0);
   let help = 0;
-  for (const p of Object.values((S.partners || {}).partners || {})) for (const [cur, v] of Object.entries(p.help_owed || {})) help += cur === 'USD' ? Math.round(N(v) * rate) : N(v);
+  for (const p of Object.values((S.partners || {}).partners || {})) for (const [cur, v] of Object.entries(p.help_owed || {})) if (N(v) > 0) help += cur === 'USD' ? Math.round(N(v) * rate) : N(v);  // долг партнёра проекту (минус) — не деньги в кассе, не прибавляем
   const oform = Math.max(0, Math.round(N(S.sumAll.oformlenie_debt_usd) * rate));
   return { wallets, carriers, taxReserve, fixed, help, oform, safe: wallets - carriers - taxReserve - fixed - help - oform };
 }
@@ -2031,7 +2037,7 @@ RENDER.calc = () => {
     ${adjustmentsList(S.adjustments.filter((x) => !x.request_id), null)}</div>
   <div class="card"><h2>Партнёры — на сегодня</h2>
     <div class="hint" style="margin:-6px 0 8px;">Доля считается по реально поступившим деньгам: завод оплатил ${S.partners.received_share != null ? Math.round(N(S.partners.received_share) * 100) + '%' : '—'} выставленного. Минус в балансе — партнёр взял авансом.</div>
-    <table><thead><tr><th>Партнёр</th><th class="num">Доля 50%</th><th class="num">Взято в счёт доли</th><th class="num">Баланс</th><th class="num">Проект должен (фин. помощь)</th></tr></thead><tbody>
+    <table><thead><tr><th>Партнёр</th><th class="num">Доля 50%</th><th class="num">Взято в счёт доли</th><th class="num">Баланс</th><th class="num">Фин. помощь<div class="muted" style="font-weight:400;">+ проект должен, − партнёр должен</div></th></tr></thead><tbody>
     ${['ismat', 'sarvar'].map((k) => { const p = P[k] || {}; return `<tr><td><b>${LBL.partner[k]}</b></td><td class="num">${fmtMoney(N(p.share_uzs) + N(p.opening_uzs), 'UZS')}</td><td class="num">${fmtMoney(p.taken_uzs, 'UZS')}</td><td class="num">${colored(p.balance_uzs, 'UZS')}</td><td class="num">${fmtMulti(p.help_owed || {}) || '—'}</td></tr>`; }).join('')}
     </tbody></table></div>
   <div class="card"><h2>Можно безопасно взять сейчас</h2>
@@ -2386,7 +2392,7 @@ function plRows(s) {
 }
 function partnersTable(pr) {
   const P = (pr || {}).partners || {};
-  return { head: ['Партнёр', 'Доля 50%', 'Взято в счёт доли', 'Баланс (+ должны ему, − взял авансом)', 'Фин. помощь — проект должен'],
+  return { head: ['Партнёр', 'Доля 50%', 'Взято в счёт доли', 'Баланс (+ должны ему, − взял авансом)', 'Фин. помощь (+ проект должен, − партнёр должен проекту)'],
     widths: [62, '*', '*', '*', '*'], align: ['left', 'right', 'right', 'right', 'right'],
     rows: ['ismat', 'sarvar'].map((k) => { const p = P[k] || {}; return [LBL.partner[k], M(N(p.share_uzs) + N(p.opening_uzs)), M(p.taken_uzs), M(p.balance_uzs), fmtMulti(p.help_owed || {}) || '—']; }) };
 }
