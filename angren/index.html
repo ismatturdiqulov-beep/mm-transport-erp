@@ -325,7 +325,7 @@ async function loadAll() {
     ['movements', 'ak_movements', 'created_at'], ['losses', 'ak_movement_losses', 'id'], ['expenses', 'ak_expenses', 'exp_date'],
     ['expenseLinks', 'ak_expense_requests', 'expense_id'], ['balances', 'ak_wallet_balances', 'wallet_id'],
     ['reqCalc', 'ak_request_calc', 'request_id'], ['tripCalc', 'ak_trip_calc_uzs', 'trip_id'], ['carrierCalc', 'ak_carrier_calc', 'carrier_id'],
-    ['deductions', 'ak_trip_deductions', 'created_at'], ['adjustments', 'ak_factory_adjustments', 'created_at'], ['periods', 'ak_periods', 'id'], ['tgChats', 'ak_tg_chats', 'chat_id'], ['tgUsers', 'ak_tg_users', 'tg_user_id'], ['inbox', 'ak_inbox', 'created_at'],
+    ['deductions', 'ak_trip_deductions', 'created_at'], ['adjustments', 'ak_factory_adjustments', 'created_at'], ['periods', 'ak_periods', 'id'], ['tgChats', 'ak_tg_chats', 'chat_id'], ['tgUsers', 'ak_tg_users', 'tg_user_id'], ['inbox', 'ak_inbox', 'created_at'], ['botUsage', 'ak_bot_usage', 'day'],
   ];
   const res = await Promise.all(T.map(([, t, o]) => fetchAll(t, o)));
   T.forEach(([k], i) => { S[k] = res[i]; });
@@ -2535,10 +2535,32 @@ function botSettingsCard() {
       : esc(LBL.partner[u.partner_key] || '—')}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">пока никого — напишите что-нибудь в группу</td></tr>'}
     </tbody></table>
     ${ed ? '<div style="margin-top:10px;"><button class="btn small" onclick="botTest()">Проверить связь (сообщение в «Расчёты»)</button></div>' : ''}
+    ${askLimitsBlock(ed)}
     <div class="note ${(S.settings.bot || {}).test_mode !== false ? 'amber' : ''}" style="margin-top:12px;">${(S.settings.bot || {}).test_mode !== false
       ? '🧪 <b>Тестовый режим включён</b>: каждое сообщение бота и сайт помечены «ПРОБНЫЙ ПЕРИОД — сверяем с Excel».' + (ed ? ' <button class="btn small" onclick="setTestMode(false)">Работаем по-настоящему</button>' : '')
       : '✅ Рабочий режим: пометки «ПРОБНЫЙ ПЕРИОД» нет.' + (ed ? ' <button class="btn small" onclick="setTestMode(true)">Вернуть тестовый режим</button>' : '')}</div>
   </div>`;
+}
+// Свободные вопросы боту в личке: лимиты и расход за месяц (0081).
+function askLimitsBlock(ed) {
+  const b = S.settings.bot || {}, daily = b.ask_daily ?? 20, cap = b.ask_monthly_usd ?? 10;
+  const month = todayIso().slice(0, 7), today = todayIso();
+  const rows = (S.botUsage || []).filter((r) => String(r.day).startsWith(month));
+  const usd = rows.reduce((a, r) => a + Number(r.usd || 0), 0), q = rows.reduce((a, r) => a + Number(r.questions || 0), 0);
+  const qToday = rows.filter((r) => r.day === today).reduce((a, r) => a + Number(r.questions || 0), 0);
+  return `<div class="note" style="margin-top:12px;"><b>💬 Свободные вопросы боту (в личке)</b><br>
+    В этом месяце: <b>${q}</b> вопр. на <b>${usd.toFixed(2)}</b> из ${cap}${q ? ` (в среднем ${(usd / q).toFixed(3)} за вопрос)` : ''}; сегодня — ${qToday}.<br>
+    Лимит: <b>${daily}</b> вопросов в день на человека, <b>${cap}</b> в месяц на всех. Когда лимит исчерпан, бот отвечает, что вопросы на сегодня (или на месяц) закончились; команды и записи работают как обычно.
+    ${ed ? `<div style="display:flex;gap:8px;align-items:flex-end;margin-top:8px;flex-wrap:wrap;">
+      <div><label style="font-size:11.5px;color:var(--text2);">Вопросов в день на человека</label><input id="ask-daily" type="number" min="0" step="1" value="${daily}" style="width:120px;"></div>
+      <div><label style="font-size:11.5px;color:var(--text2);">Потолок в месяц, $</label><input id="ask-cap" type="number" min="0" step="1" value="${cap}" style="width:120px;"></div>
+      <button class="btn small" onclick="saveAskLimits()">Сохранить лимиты</button></div>` : ''}</div>`;
+}
+async function saveAskLimits() {
+  const daily = Number(document.getElementById('ask-daily').value), cap = Number(document.getElementById('ask-cap').value);
+  if (!Number.isInteger(daily) || daily < 0 || !(cap >= 0)) return toast('Лимиты — неотрицательные числа', true);
+  try { await saveSetting('bot', { ...(S.settings.bot || {}), ask_daily: daily, ask_monthly_usd: cap }, 'лимиты вопросов боту'); await reload(); toast('Лимиты сохранены'); }
+  catch (e) { toast(humanError(e), true); }
 }
 async function setTestMode(on) {
   if (!on && !confirm('Выключить тестовый режим?\nПометка «ПРОБНЫЙ ПЕРИОД» пропадёт из сообщений бота и с сайта. Делайте это, когда цифры несколько дней сходятся с Excel.')) return;

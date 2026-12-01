@@ -27,7 +27,7 @@ const PAGE = 1000; // PostgREST отдаёт не больше 1000 строк �
 // Полный первичный ключ (для составных — все столбцы), иначе страницы могут пересечься.
 const ORDER_KEY: Record<string, string[]> = {
   ak_settings: ['key'], ak_members: ['user_id'], ak_fx_rates: ['rate_date'], ak_counters: ['series', 'period'],
-  ak_expense_requests: ['expense_id', 'request_id'], ak_tg_chats: ['chat_id'], ak_tg_users: ['tg_user_id'],
+  ak_expense_requests: ['expense_id', 'request_id'], ak_tg_chats: ['chat_id'], ak_tg_users: ['tg_user_id'], ak_bot_usage: ['day', 'chat_id'],
 };
 // ВАЖНО: у новой таблицы без столбца id — добавьте её сюда, иначе бэкап упадёт (сторож предупредит).
 

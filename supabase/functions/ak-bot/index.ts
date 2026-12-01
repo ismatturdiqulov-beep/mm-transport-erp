@@ -1226,7 +1226,37 @@ const ASK_SYSTEM = `Ты — помощник учёта блока «Ангре
 Ответ: коротко, по-русски, простым текстом без Markdown и HTML. Числа — с пробелами по три цифры (22 776 991 сум). Если перечисляешь рейсы — номер машины, фирма, дата. Укажи период, за который считал.
 Если сообщение — не вопрос, а запись (оплата, расход, цена), ответь, что записи в учёт вносятся через группу «Расчёты», здесь только ответы на вопросы.`;
 
+// Лимиты свободных вопросов (решение Исмата 2026-12-01 — чтобы не тратить много денег).
+// ak_settings 'bot': ask_daily — вопросов в день на одного человека (по умолч. 20),
+// ask_monthly_usd — потолок расходов на вопросы в месяц, $ (по умолч. 10).
+// Расход считается по токенам ответа API (цены Claude Opus 5.5 за 1 млн токенов).
+const ASK_PRICE = { in: 4, cacheWrite: 5, cacheRead: 0.2, out: 20 };
+const tashkentDay = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tashkent' });
+async function askUsage(chatId: number) {
+  const day = tashkentDay(), month = day.slice(0, 7);
+  const [{ data: b }, { data: rows }] = await Promise.all([
+    db.from('ak_settings').select('value').eq('key', 'bot').maybeSingle(),
+    db.from('ak_bot_usage').select('day, chat_id, questions, usd').gte('day', month + '-01'),
+  ]);
+  return {
+    daily: Number(b?.value?.ask_daily ?? 20), capUsd: Number(b?.value?.ask_monthly_usd ?? 10),
+    monthUsd: (rows || []).reduce((a: number, r: any) => a + Number(r.usd || 0), 0),
+    todayMine: Number((rows || []).find((r: any) => r.day === day && Number(r.chat_id) === chatId)?.questions || 0),
+  };
+}
 async function askData(chatId: number, question: string) {
+  const lim = await askUsage(chatId);
+  if (!DRY) {
+    if (lim.monthUsd >= lim.capUsd) {
+      await tg('sendMessage', { chat_id: chatId, text: `⛔ Лимит расходов на вопросы в этом месяце исчерпан ($${lim.monthUsd.toFixed(2)} из $${lim.capUsd}). Команды /otchet, /zayavki и записи работают как обычно. Лимит меняется на сайте: Настройки → бот.`, reply_markup: MENU });
+      return;
+    }
+    if (lim.todayMine >= lim.daily) {
+      await tg('sendMessage', { chat_id: chatId, text: `⛔ На сегодня лимит вопросов исчерпан (${lim.daily} в день). Завтра можно снова. Команды /otchet, /zayavki работают как обычно.`, reply_markup: MENU });
+      return;
+    }
+  }
+  let cost = 0;
   if (!DRY) await tg('sendChatAction', { chat_id: chatId, action: 'typing' });
   // короткая память: последние реплики этой лички за 30 минут (для «а за октябрь?»)
   const msgs: any[] = [];
@@ -1247,9 +1277,13 @@ async function askData(chatId: number, question: string) {
   const tools = [{ name: 'run_sql', description: 'Выполнить один SELECT по данным учёта (только чтение). Возвращает JSON-массив строк (до 200).',
     input_schema: { type: 'object', properties: { query: { type: 'string', description: 'SQL SELECT' } }, required: ['query'] } }];
   let answer = '';
-  for (let step = 0; step < 8; step++) {
+  for (let step = 0; step < 6; step++) {
+    // cache_control: схема и прошлые шаги кешируются — повторные шаги цикла в ~20 раз дешевле по входу
     const resp: any = await (anthropic.messages.create as any)({ model: MODEL, max_tokens: 4000, system, tools, messages: msgs,
-      thinking: { type: 'adaptive' }, output_config: { effort: 'medium' } }, { timeout: 120000, maxRetries: 1 });
+      thinking: { type: 'adaptive' }, output_config: { effort: 'medium' }, cache_control: { type: 'ephemeral' } }, { timeout: 120000, maxRetries: 1 });
+    const us = resp.usage || {};
+    cost += (Number(us.input_tokens || 0) * ASK_PRICE.in + Number(us.cache_creation_input_tokens || 0) * ASK_PRICE.cacheWrite
+      + Number(us.cache_read_input_tokens || 0) * ASK_PRICE.cacheRead + Number(us.output_tokens || 0) * ASK_PRICE.out) / 1e6;
     msgs.push({ role: 'assistant', content: resp.content });
     const uses = (resp.content || []).filter((b: any) => b.type === 'tool_use');
     if (resp.stop_reason !== 'tool_use' || !uses.length) {
@@ -1267,6 +1301,9 @@ async function askData(chatId: number, question: string) {
     msgs.push({ role: 'user', content: results });
   }
   if (!answer) answer = 'Не получилось найти ответ — попробуйте спросить иначе.';
+  // учёт расхода (атомарно в базе — вопросы могут идти параллельно)
+  if (DRY) DRY.push({ method: 'cost', text: `$${cost.toFixed(4)}` });
+  else await db.rpc('ak_bot_usage_add', { p_day: tashkentDay(), p_chat: chatId, p_usd: Math.round(cost * 10000) / 10000 });
   const sent = await tg('sendMessage', { chat_id: chatId, text: answer.slice(0, 4000), reply_markup: MENU });
   // ответ бота — в историю лички (для уточняющих вопросов)
   if (!DRY && sent.ok) await db.from('ak_tg_messages').upsert({ chat_id: chatId, message_id: sent.result.message_id, tg_user_id: null,
