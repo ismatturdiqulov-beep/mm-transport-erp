@@ -213,7 +213,7 @@ function fmtMoney(minor, cur) {
 }
 // «102 985 000», «1500,5», «-200» → минимальные единицы (Number, но только целые) или NaN
 function parseMoney(str) {
-  const s = String(str ?? '').replace(/[\s ]/g, '').replace(/[−–]/g, '-').replace(',', '.');
+  const s = String(str ?? '').replace(/[\s ]/g, '').replace(/[−–]/g, '-').replace(/^[+]/, '').replace(',', '.');
   const m = s.match(/^(-?)(\d+)(?:\.(\d{1,2}))?$/);
   if (!m) return NaN;
   const minor = BigInt(m[2]) * 100n + BigInt((m[3] || '').padEnd(2, '0'));
