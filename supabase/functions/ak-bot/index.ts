@@ -51,8 +51,8 @@ async function testMode(): Promise<boolean> {
 // «Сухая» проверка (режим test_cmd): ответы бота собираются сюда, в Telegram ничего не уходит.
 let DRY: any[] | null = null;
 async function tg(method: string, payload: Record<string, unknown>) {
-  if (DRY && ['sendMessage', 'editMessageText', 'setMyCommands'].includes(method)) {
-    DRY.push({ method, text: payload.text, buttons: (payload.reply_markup as any)?.inline_keyboard?.flat().map((b: any) => b.text) });
+  if (DRY && ['sendMessage', 'editMessageText', 'setMyCommands', 'setMessageReaction'].includes(method)) {
+    DRY.push({ method, chat: payload.chat_id, text: payload.text ?? JSON.stringify(payload.reaction ?? ''), buttons: (payload.reply_markup as any)?.inline_keyboard?.flat().map((b: any) => b.text) });
     return { ok: true, result: { message_id: 0 } };
   }
   if ((method === 'sendMessage' || method === 'editMessageText') && typeof payload.text === 'string' && await testMode()) {
@@ -96,6 +96,34 @@ const CAT: Record<string, string> = { loaders: 'Грузчики', broker: 'Бр
 async function chatByRole(role: 'transport' | 'finance') {
   const { data } = await db.from('ak_tg_chats').select('*').eq('role', role).maybeSingle();
   return data;
+}
+// Личка партнёра с ботом (решение Исмата 2026-12-02: карточки — в личку, группы не засорять).
+// Писать в личку можно, только если человек хоть раз нажал «Запустить» — тогда есть private-чат.
+async function privateChatOfPartner(partner: string): Promise<number | null> {
+  const { data: u } = await db.from('ak_tg_users').select('tg_user_id').eq('partner_key', partner).maybeSingle();
+  if (!u) return null;
+  const { data: c } = await db.from('ak_tg_chats').select('chat_id').eq('chat_id', u.tg_user_id).eq('type', 'private').maybeSingle();
+  return c ? Number(c.chat_id) : null;
+}
+async function privateChatOfUser(tgUserId: number | null | undefined): Promise<number | null> {
+  if (!tgUserId || !(await partnerOf(tgUserId))) return null;
+  const { data: c } = await db.from('ak_tg_chats').select('chat_id').eq('chat_id', tgUserId).eq('type', 'private').maybeSingle();
+  return c ? Number(c.chat_id) : null;
+}
+// Реакция бота на исходное сообщение в группе — вместо ответа текстом. Telegram разрешает
+// ботам только стандартный набор эмодзи: 👀 жду подтверждения, ✍ нужен ответ в личке
+// (кошелёк / заявка), 👍 записано, 👎 не записываем, 🤔 не записалось (ошибка).
+async function reactSource(chatId: number, messageId: number) {
+  if (!chatId || Number(chatId) > 0 || !messageId) return;      // только группы
+  const { data: items } = await db.from('ak_inbox').select('status, proposal').eq('source_chat_id', chatId).eq('source_message_id', messageId);
+  const st = (items || []);
+  if (!st.length) return;
+  const open = (x: any) => ['pending', 'needs_wallet', 'error'].includes(x.status);
+  const emoji = st.some((x: any) => x.status === 'needs_wallet' || (x.status === 'pending' && x.proposal?._pick)) ? '✍'
+    : st.some((x: any) => x.status === 'error') ? '🤔'
+    : st.some(open) ? '👀'
+    : st.some((x: any) => x.status === 'applied') ? '👍' : '👎';
+  return await tg('setMessageReaction', { chat_id: chatId, message_id: messageId, reaction: [{ type: 'emoji', emoji }] });
 }
 async function partnerOf(tgUserId: number | null | undefined): Promise<string | null> {
   if (!tgUserId) return null;
@@ -367,19 +395,30 @@ async function proposeFromMessage(msg: any) {
     if (a.type === 'loading') a._lines = await enrichLoading(a);
     if (inTransport) a._transport = true;
     const status = walletNeed(a) ? 'needs_wallet' : 'pending';
-    const target = inTransport ? transport : finance;
+    const group = inTransport ? transport : finance;
+    // кому карточку в личку: список машин — обоим партнёрам (подтверждает любой);
+    // записи с деньгами — Исмату (он подтверждает) и автору, если автор — другой партнёр
+    const who = inTransport ? ['ismat', 'sarvar'] : ['ismat', ...(author && author !== 'ismat' ? [author] : [])];
+    const priv = (await Promise.all(who.map(privateChatOfPartner))).filter((x): x is number => !!x);
+    // никого нельзя достать в личке — по-старому, в группу
+    const targets = priv.length ? priv : group ? [Number(group.chat_id)] : [];
     const { data: item, error } = await db.from('ak_inbox').insert({
       source_chat_id: msg.chat_id, source_message_id: msg.message_id, author_tg_user_id: msg.tg_user_id, author_partner: author,
       kind: a.type, summary: describe(a), proposal: a, status, last_asked_at: status === 'needs_wallet' ? new Date().toISOString() : null,
-      wallet_asks: status === 'needs_wallet' ? 1 : 0, tg_chat_id: target?.chat_id ?? null,
+      wallet_asks: status === 'needs_wallet' ? 1 : 0, tg_chat_id: targets[0] ?? null,
     }).select().single();
     if (error) { console.error('inbox', error); continue; }
-    if (target) {
-      const sent = await tg('sendMessage', { chat_id: target.chat_id, text: inTransport ? transportText(item) : itemText(item), parse_mode: 'HTML',
-        reply_markup: buttons(item), disable_web_page_preview: true, ...(inTransport ? { reply_to_message_id: msg.message_id } : {}) });
-      if (sent.ok) await db.from('ak_inbox').update({ tg_message_id: sent.result.message_id }).eq('id', item.id);
+    const sentTo: { chat_id: number; message_id: number }[] = [];
+    for (const chatId of targets) {
+      const inGroup = chatId < 0;
+      const sent = await tg('sendMessage', { chat_id: chatId, text: inTransport ? transportText(item) : itemText(item), parse_mode: 'HTML',
+        reply_markup: buttons(item), disable_web_page_preview: true, ...(inGroup && inTransport ? { reply_to_message_id: msg.message_id } : {}) });
+      if (sent.ok) sentTo.push({ chat_id: chatId, message_id: sent.result.message_id });
     }
+    if (sentTo.length) await db.from('ak_inbox').update({ tg_chat_id: sentTo[0].chat_id, tg_message_id: sentTo[0].message_id, tg_copies: sentTo.slice(1) }).eq('id', item.id);
   }
+  // в группе — только реакция на исходное сообщение (если карточки ушли в личку)
+  await reactSource(msg.chat_id, msg.message_id);
 }
 
 // ================= ЗАПИСЬ В УЧЁТ =================
@@ -613,6 +652,7 @@ async function applyItem(id: string, by: { tg?: number; user?: string; name: str
     const res = await applyAction(item.proposal, item.wallet, item.author_partner, d);
     await db.from('ak_inbox').update({ status: 'applied', result: { text: res }, error: null, decided_by_tg: by.tg ?? null, decided_by_user: by.user ?? null, decided_at: new Date().toISOString() }).eq('id', id);
     await updateMsg(item, `✅ Записано (${by.name}): ${res}`);
+    await notifyAuthor(item, `✅ <b>Записано</b> (${esc(by.name)}):`, by.name);
     return { ok: true, result: res };
   } catch (e: any) {
     const msg = e?.message || String(e);
@@ -626,6 +666,7 @@ async function rejectItem(id: string, by: { tg?: number; user?: string; name: st
   if (!item || item.status === 'applied') return { ok: false, error: 'уже записано' };
   await db.from('ak_inbox').update({ status: 'rejected', decided_by_tg: by.tg ?? null, decided_by_user: by.user ?? null, decided_at: new Date().toISOString() }).eq('id', id);
   await updateMsg(item, `❌ Не записываем (${by.name})`);
+  await notifyAuthor(item, `❌ <b>Не записываем</b> (${esc(by.name)}):`, by.name);
   return { ok: true };
 }
 async function chooseWallet(id: string, code: string, by: { tg?: number; user?: string; name: string; partner?: string | null }) {
@@ -640,15 +681,31 @@ async function chooseWallet(id: string, code: string, by: { tg?: number; user?: 
   return { ok: true };
 }
 async function updateMsg(item: any, footer: string, keepButtons = false) {
-  if (!item.tg_message_id) return;
-  const chatId = item.tg_chat_id ?? (await chatByRole('finance'))?.chat_id;
-  if (!chatId) return;
-  // в «Перевозках» — без денег: ошибки записи там не расписываем (подробно — на сайте)
+  // все копии карточки (личка Исмата, автора, Сарвара; или группа по-старому)
+  const { data: fresh } = await db.from('ak_inbox').select('tg_chat_id, tg_message_id, tg_copies').eq('id', item.id).maybeSingle();
+  const primaryChat = fresh?.tg_chat_id ?? item.tg_chat_id ?? (await chatByRole('finance'))?.chat_id;
+  const primaryMsg = fresh?.tg_message_id ?? item.tg_message_id;
+  const copies: { chat_id: number; message_id: number }[] = [
+    ...(primaryChat && primaryMsg ? [{ chat_id: Number(primaryChat), message_id: Number(primaryMsg) }] : []),
+    ...((fresh?.tg_copies || item.tg_copies || []) as any[]),
+  ];
   const transport = !!item.proposal?._transport;
-  const tfooter = transport && footer.startsWith('⚠️') ? '⚠️ Не записалось — подробности на сайте («Ждут подтверждения»).' : footer;
-  await tg('editMessageText', { chat_id: chatId, message_id: item.tg_message_id, parse_mode: 'HTML',
-    text: transport ? transportText(item, tfooter) : itemText(item, esc(footer)),
-    reply_markup: keepButtons ? buttons(item) : { inline_keyboard: [] } });
+  for (const c of copies) {
+    // в группе «Перевозки» — без денег: ошибки записи там не расписываем (подробно — на сайте)
+    const inGroup = Number(c.chat_id) < 0;
+    const tfooter = transport && inGroup && footer.startsWith('⚠️') ? '⚠️ Не записалось — подробности на сайте («Ждут подтверждения»).' : footer;
+    await tg('editMessageText', { chat_id: c.chat_id, message_id: c.message_id, parse_mode: 'HTML',
+      text: transport ? transportText(item, tfooter) : itemText(item, esc(footer)),
+      reply_markup: keepButtons ? buttons(item) : { inline_keyboard: [] } });
+  }
+  if (item.source_chat_id) await reactSource(Number(item.source_chat_id), Number(item.source_message_id));
+}
+// Автору сообщения (если это другой партнёр) — коротко в личку, что записано: его карточка
+// обновляется молча, без уведомления.
+async function notifyAuthor(item: any, text: string, decidedBy: string) {
+  if (!item.author_partner || PARTNER[item.author_partner] === decidedBy || item.proposal?._transport) return;
+  const chatId = await privateChatOfPartner(item.author_partner);
+  if (chatId) await tg('sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: `${text}\n${esc(item.summary.split('\n')[0])}` });
 }
 
 // ================= КОМАНДЫ В ГРУППЕ «РАСЧЁТЫ» =================
@@ -1060,7 +1117,10 @@ async function morningWallets(groupId: number) {
       await updateMsg(it, 'Напоминание о кошельке отправлено в личку с ботом.');
     const sent = await tg('sendMessage', { chat_id: chatId, parse_mode: 'HTML', reply_markup: buttons(it),
       text: `⏰ <b>Напоминание</b>: из какого кошелька?\n${itemText(it)}${it.kind === 'expense' ? '\n\nЕсли не ответить — через 3 дня от сообщения расход запишется как оплаченный лично автором.' : ''}` });
-    await db.from('ak_inbox').update({ wallet_asks: (it.wallet_asks || 0) + 1, last_asked_at: new Date().toISOString(), ...(sent.ok ? { tg_message_id: sent.result.message_id, tg_chat_id: chatId } : {}) }).eq('id', it.id);
+    // прежняя карточка остаётся в списке копий — при ответе закроются все
+    const old = it.tg_chat_id && it.tg_message_id ? [{ chat_id: Number(it.tg_chat_id), message_id: Number(it.tg_message_id) }] : [];
+    await db.from('ak_inbox').update({ wallet_asks: (it.wallet_asks || 0) + 1, last_asked_at: new Date().toISOString(),
+      ...(sent.ok ? { tg_message_id: sent.result.message_id, tg_chat_id: chatId, tg_copies: [...old, ...(it.tg_copies || [])] } : {}) }).eq('id', it.id);
     reminded++;
   }
   return { reminded, closed };
@@ -1317,8 +1377,10 @@ async function sendHelp(chatId: number) {
     '• /otchet — <b>отчёт</b>: кошельки, долг завода, долги перевозчикам, оформление\n' +
     '• /zayavki — <b>заявки</b>: заводу или перевозчику, PDF с печатью\n' +
     '• /voprosy — <b>открытые вопросы</b>\n\n' +
-    'Пишите как обычно: цены по рейсу, поступления, расходы, фото чеков. Я предложу запись с кнопками; записывает Исмат. ' +
-    'Список машин в группе «Перевозки» подтверждают Исмат или Сарвар; всё, что записано через меня, Исмат ещё одобряет на сайте.\n\n' +
+    'Пишите в группы как обычно: цены по рейсу, поступления, расходы, списки машин. В группе я только ставлю реакцию на сообщение, ' +
+    'а карточку с кнопками присылаю в личку: записи с деньгами подтверждает Исмат, списки машин — Исмат или Сарвар; ' +
+    'всё, что записано через меня, Исмат ещё одобряет на сайте.\n' +
+    'Реакции: 👀 жду подтверждения · ✍ нужен ваш ответ в личке · 👍 записано · 👎 не записываем · 🤔 не записалось.\n\n' +
     'Кнопки меню — под полем ввода 👇', reply_markup: MENU });
 }
 
@@ -1381,9 +1443,14 @@ async function handleUpdate(u: any) {
   // команды и поиск — в «Расчётах» и в личке партнёра (в «Перевозках» — только списки машин)
   if (c.role === 'finance' && text) {
     EdgeRuntime.waitUntil(ensureCommands(chat.id));
-    if (/^\/(start|help)\b/i.test(text)) { EdgeRuntime.waitUntil(runSafe(chat.id, () => sendHelp(chat.id))); return; }
+    // команда в группе — ответ тому, кто спросил, в личку (решение Исмата 2026-12-02);
+    // нет лички с ботом — по-старому, в группу
+    const isCmd = /^\/(start|help)\b/i.test(text) || !!commandOf(text);
+    const to = isPrivate || !isCmd ? chat.id : ((await privateChatOfUser(from.id)) ?? chat.id);
+    if (to !== chat.id) EdgeRuntime.waitUntil(tg('setMessageReaction', { chat_id: chat.id, message_id: m.message_id, reaction: [{ type: 'emoji', emoji: '👌' }] }));
+    if (/^\/(start|help)\b/i.test(text)) { EdgeRuntime.waitUntil(runSafe(to, () => sendHelp(to))); return; }
     const cmd = commandOf(text);
-    if (cmd) { EdgeRuntime.waitUntil(runSafe(chat.id, () => cmd === 'otchet' ? cmdReport(chat.id) : cmd === 'zayavki' ? cmdRequests(chat.id) : cmdQuestions(chat.id))); return; }
+    if (cmd) { EdgeRuntime.waitUntil(runSafe(to, () => cmd === 'otchet' ? cmdReport(to) : cmd === 'zayavki' ? cmdRequests(to) : cmdQuestions(to))); return; }
     const rt = m.reply_to_message?.from?.is_bot ? (m.reply_to_message.text || '') : '';
     const kind = rt.includes(SEARCH_MARK.f) ? 'f' : rt.includes(SEARCH_MARK.c) ? 'c' : null;
     if (kind) { EdgeRuntime.waitUntil(runSafe(chat.id, () => doSearch(chat.id, kind, text))); return; }
@@ -1545,6 +1612,21 @@ Deno.serve(async (req) => {
           else if (b.cmd === 'search') await doSearch(0, b.kind, b.q);
           else if (b.cmd === 'evening') await eveningReport(0);
           else if (b.cmd === 'ask') await askData(0, b.q);
+          else if (b.cmd === 'react') {
+            // настоящая реакция на настоящее сообщение (проверка прав бота в группе)
+            const keep = DRY; DRY = null; const res = await reactSource(b.chat_id, b.message_id); DRY = keep;
+            DRY!.push({ method: 'react', text: JSON.stringify(res) });
+          }
+          else if (b.cmd === 'route') {
+            // куда уйдут карточки и реакции: сообщение-«фальшивка» → карточки → «не записывать» → очистка
+            const fake = { id: null, chat_id: b.chat_id, message_id: b.message_id || 999999, tg_user_id: b.tg_user_id, text: b.text,
+              sent_at: new Date().toISOString(), file_id: null };
+            const t0 = new Date().toISOString();
+            await proposeFromMessage(fake);
+            const { data: made } = await db.from('ak_inbox').select('id').eq('source_chat_id', fake.chat_id).eq('source_message_id', fake.message_id).gte('created_at', t0);
+            for (const it of made || []) await rejectItem(it.id, { tg: 71433877, name: b.decider || 'Исмат' });
+            for (const it of made || []) await db.from('ak_inbox').delete().eq('id', it.id);
+          }
           else if (b.cmd === 'apply') DRY.push({ method: 'apply', text: await applyAction(b.proposal, null, 'ismat', dbAs('Бот: проверка записи')) });
           else if (b.cmd === 'fwd') {
             // повтор пробного разбора пересланных в личку сообщений: { chat_id, since }
