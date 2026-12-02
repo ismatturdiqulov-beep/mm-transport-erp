@@ -7993,14 +7993,15 @@ function renderAktSverki(){
     if(toM){const e=new Date(toM);e.setMonth(e.getMonth()+1);e.setDate(0);filtered=filtered.filter(o=>o.date<=e.toISOString().split('T')[0]);}
     const charged=filtered.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
     const income=filtered.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0);
-    const allCharged=allOps.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
-    const allIncome=allOps.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0);
-    const totalBalance=allIncome-allCharged;
+    // Баланс — на КОНЕЦ выбранного периода (входящий + оплачено − начислено за период).
+    // Раньше здесь был баланс за всё время, и при смене периода итог не менялся
+    // (баг найден пользователем 2026-12-03 на акте Каюмова).
+    const totalBalance=incoming+income-charged;
     if(sm) sm.innerHTML=`
       <div class="bs-card"><div class="bsl">Вход. остаток</div><div class="bsv ${incoming<0?'red':'green'}">${fmtN(incoming)}</div></div>
       <div class="bs-card"><div class="bsl">Начислено</div><div class="bsv red">${fmtN(charged)}</div></div>
       <div class="bs-card"><div class="bsl">Оплачено</div><div class="bsv green">${fmtN(income)}</div></div>
-      <div class="bs-card"><div class="bsl">Баланс</div><div class="bsv ${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))} ${totalBalance<0?'(долг)':'(переп.)'}</div></div>`;
+      <div class="bs-card"><div class="bsl">Баланс на конец периода</div><div class="bsv ${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))} ${totalBalance<0?'(долг)':'(переп.)'}</div></div>`;
     if(thead) thead.innerHTML='<tr><th>Дата</th><th>Тип</th><th>Описание</th><th style="text-align:right">Сумма</th></tr>';
     // "Начисление", реально списанное из кассы (Расход/Выдача/операция "Списать из
     // кассы"), помечаем отдельно — видно по наличию связанной записи в kassa
@@ -8062,8 +8063,8 @@ function printAktSverki(){
     if(toM){const e=new Date(toM);e.setMonth(e.getMonth()+1);e.setDate(0);filtered=filtered.filter(o=>o.date<=e.toISOString().split('T')[0]);}
     const charged=filtered.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
     const income=filtered.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0);
-    const totalBalance=allOps.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0)-allOps.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
-    summaryHtml=`<div class="sc"><div class="l">Вход. остаток</div><div class="v" style="color:${incoming<0?'red':'green'}">${fmtN(incoming)}</div></div><div class="sc"><div class="l">Начислено</div><div class="v" style="color:red">${fmtN(charged)}</div></div><div class="sc"><div class="l">Оплачено</div><div class="v" style="color:green">${fmtN(income)}</div></div><div class="sc"><div class="l">Баланс</div><div class="v" style="color:${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))} ${totalBalance<0?'(долг)':'(переп.)'}</div></div>`;
+    const totalBalance=incoming+income-charged;   // на конец периода (см. renderAktSverki)
+    summaryHtml=`<div class="sc"><div class="l">Вход. остаток</div><div class="v" style="color:${incoming<0?'red':'green'}">${fmtN(incoming)}</div></div><div class="sc"><div class="l">Начислено</div><div class="v" style="color:red">${fmtN(charged)}</div></div><div class="sc"><div class="l">Оплачено</div><div class="v" style="color:green">${fmtN(income)}</div></div><div class="sc"><div class="l">Баланс на конец периода</div><div class="v" style="color:${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))} ${totalBalance<0?'(долг)':'(переп.)'}</div></div>`;
     const kassaLinkedIdsP=new Set(KASSA.filter(kk=>kk.financeId).map(kk=>kk.financeId));
     tableHtml=`<table><thead><tr><th>Дата</th><th>Тип</th><th>Описание</th><th style="text-align:right">Сумма</th></tr></thead><tbody>${filtered.map(o=>`<tr><td>${fmt(o.date)}</td><td>${o.type==='income'?'Приход':'Начисление'}${o.type==='charge'&&kassaLinkedIdsP.has(o.id)?' <span style="font-size:8pt;color:#666">(💵 из кассы)</span>':''}</td><td>${o.desc||'—'}</td><td style="text-align:right;color:${o.type==='income'?'green':'red'}">${o.type==='income'?'+':'-'}${fmtN(o.amount)}</td></tr>`).join('')||'<tr><td colspan="4" style="text-align:center">Нет операций</td></tr>'}</tbody></table>`;
   }
