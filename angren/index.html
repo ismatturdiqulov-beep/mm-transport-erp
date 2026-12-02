@@ -851,7 +851,7 @@ function addCorrection(kind) {
   <div class="hint" style="margin:-8px 0 12px;">Добавляется к зафиксированному остатку, исходная цифра не меняется. <b>Плюс</b> — остаток больше, <b>минус</b> — меньше. ${esc(k.hint)}</div>
   <div class="grid2">
     ${who}
-    ${field({ k: 'amount', label: 'Сумма корректировки (+ или −)', type: 'money', req: true, hint: 'Например −2 500 000, если до старта забыли платёж перевозчику.' })}
+    ${field({ k: 'amount', label: 'Сумма корректировки (+ или −)', type: 'money', req: true, hint: 'Плюс — просто число (4 642 857), минус — со знаком (−2 500 000).' })}
     ${kind === 'wallet' ? '' : field({ k: 'currency', label: 'Валюта', type: 'select', opts: Object.fromEntries(curs.map((c) => [c, c === 'UZS' ? 'сумы' : 'доллары ($)'])), val: curs[0] })}
     ${field({ k: 'corr_date', label: 'Дата корректировки', type: 'date', val: new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tashkent' }), req: true })}
     ${field({ k: 'note', label: 'Причина (обязательно)', type: 'textarea', full: true, req: true, hint: 'Что за операция и откуда узнали: например, «забытая оплата МЕГАТРАНС 25.11, нашли в выписке банка».' })}
@@ -860,7 +860,7 @@ function addCorrection(kind) {
 }
 async function saveCorrection(kind) {
   const amount = parseMoney(val('amount'));
-  if (Number.isNaN(amount) || !amount) return toast('Сумма — число со знаком, например −2 500 000', true);
+  if (Number.isNaN(amount) || !amount) return toast('Сумма — число: 4 642 857 (плюс) или −2 500 000 (минус)', true);
   const note = (val('note') || '').trim();
   if (!note) return toast('Напишите причину корректировки', true);
   const row = { kind, amount_minor: amount, note, is_correction: true, corr_date: val('corr_date') };
