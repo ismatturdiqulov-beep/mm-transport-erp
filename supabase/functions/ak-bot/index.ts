@@ -382,6 +382,8 @@ async function proposeFromMessage(msg: any) {
   } catch (e: any) {
     await db.from('ak_tg_messages').update({ parse_error: String(e?.message || e).slice(0, 500) }).eq('id', msg.id);
     console.error('parse', e);
+    const why = aiProblem(e);
+    if (why) await alertAiDown(why, msg.id);
     return;
   }
   if (!actions.length) return;
@@ -1385,9 +1387,37 @@ async function sendHelp(chatId: number) {
 }
 
 // Ошибку команды — сообщением в группу, а не молча.
+// Ошибка ИИ (Claude) — понятным текстом, а не сырой ошибкой и не молчанием (2026-12-03:
+// ключ истёк, бот молча перестал отвечать). Ключ / доступ / оплата / перегрузка.
+function aiProblem(e: any): string | null {
+  const s = String(e?.status || '') + ' ' + String(e?.message || e || '');
+  if (/401|authentication_error|invalid x-api-key/i.test(s)) return 'ключ ИИ не работает (истёк или удалён)';
+  if (/403|permission_error/i.test(s)) return 'у ключа ИИ нет доступа';
+  if (/credit balance|billing|402/i.test(s)) return 'на счёте Anthropic закончились деньги';
+  if (/429|rate_limit/i.test(s)) return 'превышен лимит запросов к ИИ';
+  if (/529|overloaded|5\d\d\b/i.test(s)) return 'сервис ИИ перегружен';
+  return null;
+}
+const AI_DOWN_TEXT = (why: string) => `⚠️ ИИ временно недоступен: ${why}.\nКоманды /otchet и /zayavki работают. Исмату: проверить ключ на console.anthropic.com (Settings → API Keys / Billing).`;
+// Сообщения в группах не разбираются — сказать Исмату в личку, не чаще раза в 6 часов
+// (по базе: если за 6 часов уже были другие ошибки разбора — значит, уже предупреждали).
+async function alertAiDown(why: string, msgId: string) {
+  if (DRY) return;
+  const { count } = await db.from('ak_tg_messages').select('id', { count: 'exact', head: true })
+    .not('parse_error', 'is', null).neq('id', msgId).gte('sent_at', new Date(Date.now() - 6 * 3600000).toISOString());
+  if (count) return;
+  const { data: u } = await db.from('ak_tg_users').select('tg_user_id').eq('partner_key', 'ismat').maybeSingle();
+  const { data: c } = u ? await db.from('ak_tg_chats').select('chat_id').eq('chat_id', u.tg_user_id).eq('type', 'private').maybeSingle() : { data: null };
+  const chatId = c?.chat_id || (await chatByRole('finance'))?.chat_id;
+  if (chatId) await tg('sendMessage', { chat_id: chatId, text: `⚠️ ИИ недоступен: ${why}.\nСообщения в группах сейчас НЕ разбираются — проверьте ключ на console.anthropic.com. Когда заработает, напишите — пропущенные сообщения можно разобрать повторно.` });
+}
 async function runSafe(chatId: number, job: () => Promise<unknown>) {
   try { await job(); }
-  catch (e: any) { console.error(e); await tg('sendMessage', { chat_id: chatId, text: `⚠️ Не получилось: ${e?.message || e}`, reply_markup: MENU }); }
+  catch (e: any) {
+    console.error(e);
+    const why = aiProblem(e);
+    await tg('sendMessage', { chat_id: chatId, text: why ? AI_DOWN_TEXT(why) : `⚠️ Не получилось: ${e?.message || e}`, reply_markup: MENU });
+  }
 }
 // Меню команд (кнопка «/» в Telegram) — в группе «Расчёты» и в личке партнёров.
 async function ensureCommands(chatId: number) {
