@@ -2378,6 +2378,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
       <div class="form-row"><label>Из какого прихода (пачка) <span style="font-weight:400;color:var(--text3);">— необязательно, чтобы потом помнить, на что ушли деньги</span></label>
         <select id="exp-source"><option value="">— не указано —</option></select>
       </div>
+      <div class="form-row" id="exp-tax-row" style="display:none;"><label>Код налога</label><select id="exp-tax-code"></select></div>
       <div class="form-row" id="exp-fee-row" style="display:none;"><label>Комиссия банка</label>
         <select id="exp-fee"><option value="order">Платёжка: 0,1% + 1 120</option><option value="card">Пополнение корп. карты: 0,5%</option><option value="none">Без комиссии (списано банком)</option></select></div>
       <div class="form-row" id="exp-rate-row" style="display:none;"><label>Курс $ для деления по долям</label><input type="text" inputmode="numeric" class="fmt-money" id="exp-rate"></div>
@@ -3469,7 +3470,7 @@ function mapKassaFromDb(r) {
     id: r.id, wallet: r.wallet, type: r.type, date: r.date||'', cat: r.category||'',
     from: r.from_name||'', to: r.to_name||'', desc: r.description||'', amount: Number(r.amount)||0,
     tripId: r.trip_id||'', tripExpId: r.trip_exp_id||'', maintenanceId: r.maintenance_id||'',
-    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'', sourceId: r.source_id||'', fixedRef: r.fixed_ref||'',
+    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'', sourceId: r.source_id||'', fixedRef: r.fixed_ref||'', taxCode: r.tax_code||'',
     cancelled: !!r.cancelled, cancelReason: r.cancel_reason||'', cancelledAt: r.cancelled_at||'',
     reversesId: r.reverses_id||'', pairId: r.pair_id||'',
   };
@@ -4702,7 +4703,7 @@ function resetModalTextFields(modalId){
 function populateModal(id) {
   const modalsToReset=['modal-add-kontragent','modal-add-transport','modal-add-fleet','modal-new-dozv','modal-new-tir','modal-add-expense'];
   if(modalsToReset.includes(id)) resetModalTextFields(id);
-  if(id==='modal-add-expense'){ fillExpenseCats(); fillExpenseSources(); const er=document.getElementById('exp-rate'); if(er) er.value=''; toggleExpExtra(); }
+  if(id==='modal-add-expense'){ fillExpenseCats(); fillExpenseSources(); const er=document.getElementById('exp-rate'); if(er) er.value=''; const tcs=document.getElementById('exp-tax-code'); if(tcs) tcs.value=''; toggleExpExtra(); }
 
   // Default dates
   ['nt-rec','nt-exp','tt-date','td-date','rt-office-date','ra-date','ro-date','rc-date','rm-date','ch-date','pay-date','vac-start','vac-end','wb-date','lb-date','poa-date','poa-exp','poa-hired','nd-rec','nd-exp','exp-date','kop-date','ak-date','kt-date']
@@ -9501,10 +9502,13 @@ async function saveRentTaxSettings(){
   SHARES.rentTax={rate, min}; await saveCompanySettings(); openRentTaxReport(); toast('Сохранено');
 }
 // Подсказка для платёжки налогов с Р/С: делить по отчётам (НДФЛ+ЕСП зарплаты и НДФЛ с аренды)
-function payrollSplitParts(signed){
+// kind: 'ndfl' (код 46) / 'esp' (36) / 'rent' (186) / null — всё вместе
+function taxCodes(){ return (SHARES&&SHARES.taxCodes)||[{code:'46',name:'НДФЛ с зарплаты',kind:'ndfl'},{code:'36',name:'ЕСП с зарплаты',kind:'esp'},{code:'186',name:'НДФЛ с аренды имущества',kind:'rent'}]; }
+function payrollSplitParts(signed, kind){
   const {rows}=payrollCalc(); const by={}; let tot=0;
-  rows.filter(x=>x.payer&&x.salary>0).forEach(x=>{ const t=x.ndfl+x.esp; by[x.payer.ownerId]=(by[x.payer.ownerId]||0)+t; tot+=t; });
-  rentTaxCalc().rows.forEach(r=>{ by[r.ownerId]=(by[r.ownerId]||0)+r.tax; tot+=r.tax; });
+  if(!kind||kind==='ndfl'||kind==='esp') rows.filter(x=>x.payer&&x.salary>0).forEach(x=>{ const t=!kind?x.ndfl+x.esp:kind==='ndfl'?x.ndfl:x.esp; by[x.payer.ownerId]=(by[x.payer.ownerId]||0)+t; tot+=t; });
+  if(!kind||kind==='rent') rentTaxCalc().rows.forEach(r=>{ by[r.ownerId]=(by[r.ownerId]||0)+r.tax; tot+=r.tax; });
+  if(kind&&!['ndfl','esp','rent'].includes(kind)) return null;
   if(!tot) return null;
   let rest=signed; const ids=Object.keys(by);
   return ids.map((id,i)=>{ const a=i===ids.length-1?rest:Math.round(signed*by[id]/tot); rest-=a; return {owner_id:id, amount:a}; }).filter(p=>p.amount);
@@ -9614,7 +9618,11 @@ function shareSuggest(k){
   if(k.tripId){ const t=TRIPS.find(x=>x.id===k.tripId); const r=t&&ownerByTruck(t.truckId); if(r) return one(r.o, 'рейс: '+r.why, !r.weak); }
   if(k.maintenanceId){ const m=MAINTENANCE.find(x=>x.id===k.maintenanceId); const r=m&&ownerByTruck(m.transportId); if(r) return one(r.o, 'ТО: '+r.why, !r.weak); }
   // 4б) налоги по зарплате с Р/С — по отчёту НДФЛ/ЕСП (чьи сотрудники)
-  if(k.cat==='tax'){ const parts=payrollSplitParts(signed); if(parts) return {parts, why:'налоги по зарплате — по отчёту НДФЛ/ЕСП (проверьте, что это они)', sure:false}; }
+  if(k.cat==='tax'){
+    const tc=taxCodes().find(t=>t.code===k.taxCode);
+    const parts=payrollSplitParts(signed, tc?tc.kind:null);
+    if(parts) return {parts, why:tc?`налог код ${tc.code} (${tc.name}) — по отчёту`:'налоги — по отчётам НДФЛ/ЕСП/аренды (код не указан — проверьте)', sure:!!tc};
+  }
   // 5) общий расход — по процентам на дату
   const cat=(EXPENSE_CATS||[]).find(c=>c.id===k.cat);
   if(cat&&cat.shared){
@@ -9675,6 +9683,9 @@ function toggleExpExtra(){
   const w=(document.getElementById('exp-wallet')||{}).value;
   const cat=(EXPENSE_CATS||[]).find(c=>c.id===(document.getElementById('exp-cat')||{}).value);
   const feeRow=document.getElementById('exp-fee-row'); if(feeRow) feeRow.style.display=shareWallets().includes(w)?'block':'none';
+  const taxRow=document.getElementById('exp-tax-row'), isTax=(document.getElementById('exp-cat')||{}).value==='tax';
+  if(taxRow){ taxRow.style.display=isTax?'block':'none'; const sel=document.getElementById('exp-tax-code');
+    if(sel&&!sel.options.length) sel.innerHTML='<option value="">— не указан —</option>'+taxCodes().map(t=>`<option value="${t.code}">${t.code} — ${escapeHtml(t.name)}</option>`).join(''); }
   const rateRow=document.getElementById('exp-rate-row');
   if(rateRow){ const need=walletCur(w)==='USD'&&cat&&cat.shared; rateRow.style.display=need?'block':'none';
     const el=document.getElementById('exp-rate'); if(need&&el&&!el.value) el.value=formatNumberSpaces(String(FX_RATES.USD||'')); }
@@ -10117,7 +10128,7 @@ function renderKassa(){
     <td>${fmt(k.date)}</td>
     <td>${walletName(k.wallet)}</td>
     <td>${typeLabel(k.type)}</td>
-    <td>${k.cat==='reversal'?'↩ Отмена':catLabel(k.cat)}${k.project?'<div style="font-size:11px;color:var(--text3);">проект: '+escapeHtml(k.project)+'</div>':''}</td>
+    <td>${k.cat==='reversal'?'↩ Отмена':catLabel(k.cat)}${k.taxCode?' <span style="font-size:11px;color:var(--text3);">код '+escapeHtml(k.taxCode)+'</span>':''}${k.project?'<div style="font-size:11px;color:var(--text3);">проект: '+escapeHtml(k.project)+'</div>':''}</td>
     <td>${k.to||k.from||'—'}</td>
     <td>${k.desc||'—'}${k.sourceId?(()=>{const s=KASSA.find(x=>x.id===k.sourceId);return s?'<div style="font-size:11px;color:var(--text3);">из пачки: '+escapeHtml(lotTitle(s))+'</div>':'';})():''}${k.cancelled?`<div style="font-size:11px;color:var(--red);">отменена: ${escapeHtml(k.cancelReason)}</div>`:''}</td>
     <td class="${(k.type==='income'||k.type==='trip_payment')?'amount-pos':'amount-neg'}"${k.cancelled?' style="text-decoration:line-through"':''}>${fmtN(k.amount)}${walletCur(k.wallet)==='USD'?' $':''}</td>
@@ -10156,6 +10167,7 @@ async function _saveExpenseImpl(){
       company_id:CURRENT_PROFILE.company_id, wallet, type:'expense', date, category,
       to_name:toName,
       description:desc, amount, project:project||null, source_id:((document.getElementById('exp-source')||{}).value)||null, pair_id:pairId,
+      tax_code:category==='tax'?(((document.getElementById('exp-tax-code')||{}).value)||null):null,
     }).select().single();
     if (error) { alert('Не удалось сохранить расход: '+error.message); return; }
     KASSA.push(mapKassaFromDb(data));
