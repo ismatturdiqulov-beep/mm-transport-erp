@@ -3297,15 +3297,19 @@ function mapFinanceFromDb(r) {
     id: r.id, date: r.date||'', fleetId: r.fleet_id||'', kontragentId: r.kontragent_id||'',
     person: r.person_name||'', type: r.type, cat: r.category||'', desc: r.description||'',
     amount: r.amount||0, paid: r.paid||0, wallet: r.wallet||'',
+    // отмена вместо удаления (0084): отменённая строка + встречная (reversesId)
+    cancelled: !!r.cancelled, cancelReason: r.cancel_reason||'', reversesId: r.reverses_id||'',
   };
 }
 
 function mapKassaFromDb(r) {
   return {
     id: r.id, wallet: r.wallet, type: r.type, date: r.date||'', cat: r.category||'',
-    from: r.from_name||'', to: r.to_name||'', desc: r.description||'', amount: r.amount,
+    from: r.from_name||'', to: r.to_name||'', desc: r.description||'', amount: Number(r.amount)||0,
     tripId: r.trip_id||'', tripExpId: r.trip_exp_id||'', maintenanceId: r.maintenance_id||'',
     financeId: r.finance_id||'', createdAt: r.created_at||'',
+    cancelled: !!r.cancelled, cancelReason: r.cancel_reason||'', cancelledAt: r.cancelled_at||'',
+    reversesId: r.reverses_id||'', pairId: r.pair_id||'',
   };
 }
 
@@ -8017,7 +8021,7 @@ function renderAktSverki(){
     const allOps=FINANCE.filter(f=>f.kontragentId===k.id)
       .map(f=>({id:f.id, date:f.date, type:(f.type==='payment'||f.type==='vacation')?'income':'charge',
                 amount:(f.type==='payment'||f.type==='vacation')?(f.paid||0):(f.amount||0),
-                desc:f.desc}))
+                desc:f.desc, cancelled:f.cancelled, cancelReason:f.cancelReason, rev:f.cat==='reversal'}))
       .sort((a,b)=>new Date(a.date)-new Date(b.date));
     const before=fromM?allOps.filter(o=>o.date<fromM+'-01'):[];
     const incoming=before.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0)
@@ -8044,7 +8048,7 @@ function renderAktSverki(){
     if(tb) tb.innerHTML=filtered.map(o=>`<tr>
       <td>${fmt(o.date)}</td>
       <td><span class="tag ${o.type==='income'?'green':'amber'}">${o.type==='income'?'Приход':'Начисл.'}</span>${o.type==='charge'&&kassaLinkedIds.has(o.id)?' <span class="tag gray" style="font-size:9px;" title="Реально списано из кассы">💵 из кассы</span>':''}</td>
-      <td>${o.desc||'—'}</td>
+      <td>${o.desc||'—'}${o.cancelled?' <span class="tag gray" title="'+escapeHtml(o.cancelReason||'')+'">отменена</span>':''}${o.rev?' <span class="tag gray">↩ отмена</span>':''}</td>
       <td style="text-align:right;font-weight:600;color:${o.type==='income'?'var(--green)':'var(--red)'}">${o.type==='income'?'+':'-'}${fmtN(o.amount)}</td>
     </tr>`).join('')||'<tr><td colspan="4" style="text-align:center;padding:16px;color:var(--text3)">Нет операций за период</td></tr>';
   }
@@ -8088,7 +8092,7 @@ function printAktSverki(){
     const allOps=FINANCE.filter(f=>f.kontragentId===k.id)
       .map(f=>({id:f.id, date:f.date, type:(f.type==='payment'||f.type==='vacation')?'income':'charge',
                 amount:(f.type==='payment'||f.type==='vacation')?(f.paid||0):(f.amount||0),
-                desc:f.desc}))
+                desc:f.desc, cancelled:f.cancelled, cancelReason:f.cancelReason, rev:f.cat==='reversal'}))
       .sort((a,b)=>new Date(a.date)-new Date(b.date));
     const before=fromM?allOps.filter(o=>o.date<fromM+'-01'):[];
     const incoming=before.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0)-before.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
@@ -8100,7 +8104,7 @@ function printAktSverki(){
     const totalBalance=incoming+income-charged;   // на конец периода (см. renderAktSverki)
     summaryHtml=`<div class="sc"><div class="l">Вход. остаток</div><div class="v" style="color:${incoming<0?'red':'green'}">${fmtN(incoming)}</div></div><div class="sc"><div class="l">Начислено</div><div class="v" style="color:red">${fmtN(charged)}</div></div><div class="sc"><div class="l">Оплачено</div><div class="v" style="color:green">${fmtN(income)}</div></div><div class="sc"><div class="l">Баланс на конец периода</div><div class="v" style="color:${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))} ${totalBalance<0?'(долг)':'(переп.)'}</div></div>`;
     const kassaLinkedIdsP=new Set(KASSA.filter(kk=>kk.financeId).map(kk=>kk.financeId));
-    tableHtml=`<table><thead><tr><th>Дата</th><th>Тип</th><th>Описание</th><th style="text-align:right">Сумма</th></tr></thead><tbody>${filtered.map(o=>`<tr><td>${fmt(o.date)}</td><td>${o.type==='income'?'Приход':'Начисление'}${o.type==='charge'&&kassaLinkedIdsP.has(o.id)?' <span style="font-size:8pt;color:#666">(💵 из кассы)</span>':''}</td><td>${o.desc||'—'}</td><td style="text-align:right;color:${o.type==='income'?'green':'red'}">${o.type==='income'?'+':'-'}${fmtN(o.amount)}</td></tr>`).join('')||'<tr><td colspan="4" style="text-align:center">Нет операций</td></tr>'}</tbody></table>`;
+    tableHtml=`<table><thead><tr><th>Дата</th><th>Тип</th><th>Описание</th><th style="text-align:right">Сумма</th></tr></thead><tbody>${filtered.map(o=>`<tr><td>${fmt(o.date)}</td><td>${o.type==='income'?'Приход':'Начисление'}${o.type==='charge'&&kassaLinkedIdsP.has(o.id)?' <span style="font-size:8pt;color:#666">(💵 из кассы)</span>':''}</td><td>${o.desc||'—'}${o.cancelled?' (отменена)':''}</td><td style="text-align:right;color:${o.type==='income'?'green':'red'}">${o.type==='income'?'+':'-'}${fmtN(o.amount)}</td></tr>`).join('')||'<tr><td colspan="4" style="text-align:center">Нет операций</td></tr>'}</tbody></table>`;
   }
 
   const win=window.open('','_blank','width=760,height=600');
@@ -8517,7 +8521,7 @@ function renderFleetHistory(){
     <div class="bs-card"><div class="bsl">Начислено за период</div><div class="bsv red">${fmtN(pCharged)}</div></div>
     <div class="bs-card"><div class="bsl">Оплачено за период</div><div class="bsv green">${fmtN(pPaid)}</div></div>
     <div class="bs-card"><div class="bsl">Общий долг</div><div class="bsv ${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))}${totalBalance<0?' (долг)':' (+)'}</div></div>`;
-  const cats={plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
   // Начисления/возвраты по ТИР и ДОЗВОЛУ редактируются/удаляются только через
   // "Откат передачи" на странице ТИР/Дозвол — иначе документ останется числиться
   // выданным, хотя начисление за него исчезнет (найдено аудитом 2026-07-16).
@@ -8549,7 +8553,7 @@ function printFleetHistory(){
   const pCharged=period.reduce((s,o)=>s+o.amount,0);
   const pPaid=period.reduce((s,o)=>s+o.paid,0);
   const totalBalance=(allOps.reduce((s,o)=>s+o.paid,0))-(allOps.reduce((s,o)=>s+o.amount,0));
-  const cats={plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
   const rows=period.map(o=>`<tr><td>${fmt(o.date)}</td><td>${o.type==='payment'?'Приход':o.type==='vacation'?'Отпуск':'Начисл.'}</td><td>${cats[o.cat]||''}</td><td>${o.desc||'—'}</td><td style="color:red">${o.amount>0?fmtN(o.amount):''}</td><td style="color:green">${o.paid>0?fmtN(o.paid):''}</td></tr>`).join('');
   const win=window.open('','_blank','width=720,height=560');
   win.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${name} — История</title>
@@ -9078,8 +9082,11 @@ function renderKassa(){
   if(wEl) wEl.innerHTML=KASSA_WALLETS.filter(w=>w.active!==false).sort((a,b)=>(a.order||99)-(b.order||99)).map(w=>{
     const wid=w.id;
     const bal=kassaBalance(wid);
-    const inc=KASSA.filter(k=>k.wallet===wid&&(k.type==='income'||k.type==='trip_payment')).reduce((s,k)=>s+k.amount,0);
-    const exp=KASSA.filter(k=>k.wallet===wid&&(k.type==='expense'||k.type==='payout')).reduce((s,k)=>s+k.amount,0);
+    // в «Приходы/Расходы» отменённые записи и их встречные не входят (остаток от этого
+    // не меняется — kassaBalance считает обе, они взаимно гасятся)
+    const live=k=>k.wallet===wid&&!k.cancelled&&k.cat!=='reversal';
+    const inc=KASSA.filter(k=>live(k)&&(k.type==='income'||k.type==='trip_payment')).reduce((s,k)=>s+k.amount,0);
+    const exp=KASSA.filter(k=>live(k)&&(k.type==='expense'||k.type==='payout')).reduce((s,k)=>s+k.amount,0);
     return `<div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:16px 18px;flex:1;min-width:160px;">
       <div style="font-size:13px;font-weight:600;margin-bottom:10px;">${w.icon} ${w.name}</div>
       <div style="font-size:24px;font-weight:700;font-family:var(--mono);color:${bal<0?'var(--red)':'var(--text)'};margin-bottom:8px;">${fmtN(bal)}</div>
@@ -9106,15 +9113,22 @@ function renderKassa(){
     if(type==='trip_payment')return '<span class="tag green">💰 Оплата рейса</span>';
     return '<span class="tag red">Расход</span>';
   };
-  document.getElementById('kassa-tbody').innerHTML=data.map(k=>`<tr>
+  // Отмена вместо удаления (шаг 3а, 2026-12-03): отменённая запись остаётся серой с
+  // причиной, встречная помечена «↩ отмена»; кнопка ✕ больше не стирает запись.
+  const actionCell=k=>{
+    if(k.cancelled) return `<span class="tag gray" title="${escapeHtml(k.cancelReason)}">отменена</span>`;
+    if(k.cat==='reversal') return '<span class="tag gray">↩ отмена</span>';
+    return `<button class="btn xs" title="Отменить запись (с причиной). Запись останется в истории." onclick="cancelKassaEntry('${k.id}')">Отменить</button>`;
+  };
+  document.getElementById('kassa-tbody').innerHTML=data.map(k=>`<tr${k.cancelled?' style="opacity:.5"':''}>
     <td>${fmt(k.date)}</td>
     <td>${walletName(k.wallet)}</td>
     <td>${typeLabel(k.type)}</td>
-    <td>${EXP_CATS[k.cat]||k.cat||'—'}</td>
+    <td>${k.cat==='reversal'?'↩ Отмена':(EXP_CATS[k.cat]||k.cat||'—')}</td>
     <td>${k.to||k.from||'—'}</td>
-    <td>${k.desc||'—'}</td>
-    <td class="${(k.type==='income'||k.type==='trip_payment')?'amount-pos':'amount-neg'}">${fmtN(k.amount)}</td>
-    <td><button class="btn xs danger" onclick="deleteKassaEntry('${k.id}')">✕</button></td>
+    <td>${k.desc||'—'}${k.cancelled?`<div style="font-size:11px;color:var(--red);">отменена: ${escapeHtml(k.cancelReason)}</div>`:''}</td>
+    <td class="${(k.type==='income'||k.type==='trip_payment')?'amount-pos':'amount-neg'}"${k.cancelled?' style="text-decoration:line-through"':''}>${fmtN(k.amount)}</td>
+    <td>${actionCell(k)}</td>
   </tr>`).join('')||'<tr><td colspan="8" style="text-align:center;padding:30px;color:var(--text3)">Нет операций</td></tr>';
 }
 
@@ -9205,6 +9219,46 @@ async function editKassaInit(wallet){
 // Найдено аудитом 2026-07-16: удаление записи в кассе раньше не трогало её "пару" —
 // начисление/оплату у арендатора (если это был "Приход") или аванс по рейсу (если это
 // была привязанная к рейсу выдача). Теперь откатываем обе стороны вместе.
+// Отмена записи кассы (шаг 3а). Всё в базе делает mm_cancel_kassa одной операцией
+// (касса + вторая половина перевода + встречная строка в акте сверки + баланс ПС +
+// аванс рейса) — либо всё, либо ничего. Здесь — только подтверждение, обновление
+// данных на экране и уведомления.
+async function cancelKassaEntry(id){
+  const k=KASSA.find(x=>x.id===id); if(!k) return;
+  let what=`${walletName(k.wallet)} · ${fmtN(k.amount)}${k.desc?' · '+k.desc:''}`;
+  let extra='';
+  if(k.pairId||k.cat==='transfer') extra='\nЭто перевод — отменятся ОБЕ половины (оба кошелька).';
+  else if(k.financeId) extra='\nВ акте сверки контрагента появится встречная строка, долг пересчитается, контрагенту уйдёт уведомление.';
+  else if(k.tripId&&k.type==='payout') extra='\nВыданный аванс по рейсу уменьшится.';
+  const reason=prompt(`Отменить запись?\n${what}${extra}\n\nЗапись останется в истории с пометкой «отменена».\nПричина (обязательно):`);
+  if(reason===null) return;
+  if(!reason.trim()){ alert('Без причины отменить нельзя'); return; }
+  const { data, error } = await sbClient.rpc('mm_cancel_kassa', { p_id:id, p_reason:reason.trim() });
+  if(error){ alert('Не удалось отменить: '+error.message); return; }
+  // обновить данные на экране тем, что вернула база
+  for(const r of data.kassa||[]){
+    const m=mapKassaFromDb(r); const i=KASSA.findIndex(x=>x.id===m.id);
+    if(i>=0) KASSA[i]=m; else KASSA.push(m);
+  }
+  const finChanged=[];
+  for(const r of data.finance||[]){
+    const m=mapFinanceFromDb(r); const i=FINANCE.findIndex(x=>x.id===m.id);
+    if(i>=0) FINANCE[i]=m; else FINANCE.push(m);
+    finChanged.push(m);
+  }
+  for(const r of data.fleet||[]){ const f=FLEET.find(x=>x.id===r.id); if(f){ f.balance=Number(r.balance)||0; f.ops=r.ops||f.ops; } }
+  for(const r of data.trips||[]){ const t=TRIPS.find(x=>x.id===r.id); if(t) t.advancePaid=Number(r.advance_paid)||0; }
+  // уведомление контрагенту (решение Исмата: да, с причиной)
+  const orig=finChanged.find(f=>f.cancelled);
+  if(orig&&orig.kontragentId){
+    const amt=orig.type==='charge'?orig.amount:(orig.paid||orig.amount);
+    notifyKontragent(orig.kontragentId, `↩ Отменена ${orig.type==='charge'?'запись начисления':'оплата'}: ${fmtN(amt)} сум${orig.desc?' ('+orig.desc+')':''}.\nПричина: ${reason.trim()}\n💰 ${kgBalanceLine(orig.kontragentId)}`);
+  }
+  if(ownerNotifyEnabled('kassa')) notifyOwner(`↩ Касса: отменена запись ${what}.\nПричина: ${reason.trim()}`);
+  toast('Запись отменена'); renderKassa(); renderFleet(); renderTrips();
+  if(typeof renderTenants==='function') renderTenants();
+}
+
 async function deleteKassaEntry(id){
   const k=KASSA.find(x=>x.id===id);
   let warn='';
@@ -9857,7 +9911,7 @@ function renderFinance(){
   if(fP) data=data.filter(f=>f.person===fP);
   if(fT) data=data.filter(f=>f.type===fT);
   if(fM) data=data.filter(f=>f.date.startsWith(fM));
-  const cats={plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',vacation:'Отпуск',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',vacation:'Отпуск',adjustment:'Корректировка','':''};
   const fleetLabel=f=>{ if(!f.fleetId) return ''; const u=FLEET.find(x=>x.id===f.fleetId); return u?`<br><span style="font-size:10px;color:var(--text3)">${u.label}</span>`:''; };
   document.getElementById('finance-tbody').innerHTML=data.map(f=>`<tr>
     <td>${fmt(f.date)}</td>
@@ -10033,17 +10087,19 @@ async function _saveKassaTransferImpl(){
   if(from===to){alert('Нельзя переводить в тот же кошелёк');return;}
   const date=document.getElementById('kt-date').value||todayStr;
   const desc=document.getElementById('kt-desc').value||'Перевод между кошельками';
+  // Обе половины перевода связаны pair_id — отмена одной снимает обе (0084).
+  const pairId = crypto.randomUUID();
   // Списание из источника
   const { data:outData, error:outErr } = await sbClient.from('kassa').insert({
     company_id:CURRENT_PROFILE.company_id, wallet:from, type:'expense', date, category:'transfer',
-    to_name:walletName(to), description:`${desc} → ${walletName(to)}`, amount,
+    to_name:walletName(to), description:`${desc} → ${walletName(to)}`, amount, pair_id:pairId,
   }).select().single();
   if (outErr) { alert('Не удалось сохранить перевод: '+outErr.message); return; }
   KASSA.push(mapKassaFromDb(outData));
   // Поступление в назначение
   const { data:inData, error:inErr } = await sbClient.from('kassa').insert({
     company_id:CURRENT_PROFILE.company_id, wallet:to, type:'income', date, category:'transfer',
-    from_name:walletName(from), description:`${desc} ← ${walletName(from)}`, amount,
+    from_name:walletName(from), description:`${desc} ← ${walletName(from)}`, amount, pair_id:pairId,
   }).select().single();
   if (!inErr) KASSA.push(mapKassaFromDb(inData));
   closeModal('modal-kassa-transfer');
@@ -10970,7 +11026,7 @@ function tripTotalExpenses(trip){return (trip.expenses||[]).reduce((s,e)=>s+e.am
 // Остаток аванса, выданного водителю: выдано наличными на руки (kassa type='payout') минус
 // то, что он уже потратил ИЗ ЭТОГО аванса (расходы с кошельком wallet==='driver'). Расходы,
 // оплаченные картой/р-с компании, водителя не касаются и на остаток не влияют.
-function tripAdvanceIssued(trip){return KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout').reduce((s,k)=>s+k.amount,0);}
+function tripAdvanceIssued(trip){return KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout'&&!k.cancelled).reduce((s,k)=>s+k.amount,0);}
 function tripAdvanceSpent(trip){return (trip.expenses||[]).filter(e=>e.wallet==='driver').reduce((s,e)=>s+e.amount,0);}
 function tripAdvanceRemaining(trip){return tripAdvanceIssued(trip)-tripAdvanceSpent(trip);}
 // Штраф/доплата привязана к плечу (legIdx). type:'charge' — доплата клиенту (увеличивает долг), 'discount' — штраф/скидка (уменьшает долг)
@@ -11807,7 +11863,7 @@ function openFinishTrip(tripId){
   const trip=TRIPS.find(t=>t.id===tripId);if(!trip)return;
   const driver=tripGetDriver(trip),truck=tripGetTruck(trip);
   const expenses=tripTotalExpenses(trip);
-  const advance=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout').reduce((s,k)=>s+k.amount,0);
+  const advance=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout'&&!k.cancelled).reduce((s,k)=>s+k.amount,0);
   const tirIdsAll2=[...new Set([...(trip.tirIds||[]),...TIRS.filter(x=>x.tripId===trip.id).map(x=>x.id)])];
   const tirNums=tirIdsAll2.map(id=>(TIRS.find(x=>x.id===id)||{}).num||id).join(', ');
   const legs=trip.legs||[];
@@ -11853,7 +11909,7 @@ function openFinishTrip(tripId){
   const advInfo=document.getElementById('tf-advance-info');
   if(advInfo){
     if(advance>0){
-      const advPayouts=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout');
+      const advPayouts=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout'&&!k.cancelled);
       advInfo.innerHTML=advPayouts.map(p=>`<span class="tag amber">💵 ${fmt(p.date)}: ${fmtN(p.amount)} — ${p.desc||p.to||'Выдача'}</span>`).join(' ')+
         `<div style="margin-top:4px;font-size:12px;font-weight:600;">Итого выдано: ${fmtN(advance)} сум</div>`;
     } else {
@@ -11982,7 +12038,7 @@ function openTripDetail(tripId){
   const paid=tripTotalPaid(trip),debt=tripDebt(trip);
   const km=tripKm(trip),fuelUsed=tripFuelUsed(trip),per100=tripFuelPer100(trip);
   const loadedKm=tripLoadedKm(trip),emptyKm=tripEmptyKm(trip),normInfo=tripFuelNormInfo(trip);
-  const advance=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout').reduce((s,k)=>s+k.amount,0);
+  const advance=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout'&&!k.cancelled).reduce((s,k)=>s+k.amount,0);
   // ТИРы: из tirIds рейса + из записей ТИР с tripId
   const tirIdsFromRecords = TIRS.filter(x=>x.tripId===trip.id).map(x=>x.id);
   const allTirIds = [...new Set([...(trip.tirIds||[]), ...tirIdsFromRecords])];
@@ -12281,7 +12337,7 @@ function printTripReport(tripId){
   const tirNums=tirIdsAll2.map(id=>(TIRS.find(x=>x.id===id)||{}).num||id).join(', ');
   const dozvNums=(trip.dozvIds||[]).map(id=>{const d=DOZV.find(x=>x.id===id);return d?d.num+' ('+d.country+')':id;}).join(', ');
   // Все выдачи аванса по рейсу
-  const payouts=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout');
+  const payouts=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout'&&!k.cancelled);
   const totalAdvance=payouts.reduce((s,k)=>s+k.amount,0);
   const cashReturn=trip.cashReturn||0;
   // Найти ЗП водителю в расходах
@@ -12478,7 +12534,7 @@ function printTripReportShort(tripId){
     {size:170, legendFontSize:'9.5pt'}
   );
 
-  const payouts=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout');
+  const payouts=KASSA.filter(k=>k.tripId===trip.id&&k.type==='payout'&&!k.cancelled);
   const totalAdvance=payouts.reduce((s,k)=>s+k.amount,0);
   const cashReturn=trip.cashReturn||0;
   const salaryExp=expenses.filter(e=>e.cat==='salary').reduce((s,e)=>s+e.amount,0);
