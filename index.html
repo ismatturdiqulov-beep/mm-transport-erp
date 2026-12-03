@@ -506,6 +506,14 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         </div>
         <div style="background:var(--surface2);border-radius:var(--radius);padding:14px;">
           <div style="font-size:12px;font-weight:600;margin-bottom:10px;">📄 Покупные цены ДОЗВОЛ</div>
+          <div style="font-size:11px;color:var(--text3);margin-bottom:6px;">Расчёт как в МИНТРАНС: за каждый дозвол — % от БРВ, плюс за рассмотрение заявки — % от БРВ, делится на все дозволы заявки. Когда БРВ поменяется — поменяйте одно число.</div>
+          <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:6px;">
+            <div class="form-row"><label style="font-size:11px">БРВ, сум</label><input type="text" inputmode="numeric" class="fmt-money" id="buy-brv" oninput="renderBrvPreview()" style="width:100%;padding:6px 8px;border:1px solid var(--border2);border-radius:var(--radius);font-family:var(--mono);font-size:13px"></div>
+            <div class="form-row"><label style="font-size:11px">% за дозвол</label><input type="text" inputmode="decimal" id="buy-dozv-pct" oninput="renderBrvPreview()" style="width:100%;padding:6px 8px;border:1px solid var(--border2);border-radius:var(--radius);font-size:13px"></div>
+            <div class="form-row"><label style="font-size:11px">% за заявку</label><input type="text" inputmode="decimal" id="buy-app-pct" oninput="renderBrvPreview()" style="width:100%;padding:6px 8px;border:1px solid var(--border2);border-radius:var(--radius);font-size:13px"></div>
+          </div>
+          <div id="buy-brv-preview" style="font-size:11.5px;margin:2px 0 10px;"></div>
+          <div style="font-size:11px;color:var(--text3);margin-bottom:4px;">Фиксированные цены ниже работают, только если БРВ не указан:</div>
           <div class="form-row"><label style="font-size:11px">Е-ПЕРМИТ (покупная, сум)</label><input type="text" inputmode="numeric" class="fmt-money" id="buy-epermit" style="width:100%;padding:6px 8px;border:1px solid var(--border2);border-radius:var(--radius);font-family:var(--mono);font-size:13px"></div>
           <div class="form-row"><label style="font-size:11px">Бумажный (покупная, сум)</label><input type="text" inputmode="numeric" class="fmt-money" id="buy-paper" style="width:100%;padding:6px 8px;border:1px solid var(--border2);border-radius:var(--radius);font-family:var(--mono);font-size:13px"></div>
           <div class="form-row"><label style="font-size:11px">Списывать с кошелька</label><select id="buy-dozv-wallet" style="width:100%;padding:6px 8px;border:1px solid var(--border2);border-radius:var(--radius);font-size:13px"></select></div>
@@ -1280,6 +1288,8 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         <label>Подвижной состав * (Е-ПЕРМИТ сразу закрепляется за машиной)</label>
         <select id="nd-fleet"></select>
       </div>
+      <div class="form-row" id="nd-app-count-row"><label>Дозволов в заявке МИНТРАНС <span style="font-weight:400;color:var(--text3);">(влияет на закупочную цену: 25% БРВ за дозвол + 10% БРВ за заявку, делится на все дозволы заявки)</span></label>
+        <select id="nd-app-count" onchange="updateDozBuyPreview()"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></div>
       <div style="padding:10px 14px;background:var(--surface2);border-radius:var(--radius-lg);border-left:3px solid var(--accent2);margin-top:8px;">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500;margin-bottom:8px;">
           <input type="checkbox" id="nd-custom-price-check" onchange="toggleDozvCustomPrice(this.checked)">
@@ -4954,22 +4964,29 @@ function setDozType(val){
   const fleetRow=document.getElementById('nd-fleet-row');
   if(fleetRow) fleetRow.style.display=val==='yes'?'block':'none';
   // Show buy price preview
-  const buyP=val==='yes'?(BUY_PRICES.epermit||0):(BUY_PRICES.paper||0);
-  if(preview){
-    preview.style.display=buyP>0?'block':'none';
-    preview.textContent=`💳 Будет списано из Р/С: ${fmtN(buyP)} сум`;
-  }
+  updateDozBuyPreview();
   if(val==='yes') { const exp=document.getElementById('nd-exp'); if(exp) exp.value=''; }
   autoDozExpiry();
 }
 
+// Подсказка «сколько и откуда спишется» (шаг 4: раньше всегда писала «из Р/С», хотя
+// списывается с кошелька из настроек — обычно «Счёт в МИНТРАНС»).
+function updateDozBuyPreview(){
+  const preview=document.getElementById('nd-buy-preview'); if(!preview) return;
+  const ep=(document.getElementById('nd-epermit')||{}).value==='yes';
+  const n=parseInt((document.getElementById('nd-app-count')||{}).value)||1;
+  const p=dozvBuyPrice(ep,n);
+  preview.style.display=p>0?'block':'none';
+  const how=Number(BUY_PRICES.brv)>0?` (заявка на ${n}: ${BUY_PRICES.dozvPct??25}% БРВ + ${BUY_PRICES.appPct??10}% БРВ / ${n})`:'';
+  preview.textContent=`💳 Будет списано с «${walletName(BUY_PRICES.dozvWallet||'bank')}»: ${fmtN(p)} сум${how}`;
+}
 // Init setDozType on modal open — call from populateModal
 function initDozModal(){
   // Show buy prices in type cards
   const ep=document.getElementById('nd-epermit-price');
   const pp=document.getElementById('nd-paper-price');
-  if(ep) ep.textContent=BUY_PRICES.epermit>0?`Покупная: ${fmtN(BUY_PRICES.epermit)} сум`:'';
-  if(pp) pp.textContent=BUY_PRICES.paper>0?`Покупная: ${fmtN(BUY_PRICES.paper)} сум`:'';
+  if(ep) ep.textContent=dozvBuyPrice(true,1)>0?`Покупная: ${fmtN(dozvBuyPrice(true,1))} сум`:'';
+  if(pp) pp.textContent=dozvBuyPrice(false,1)>0?`Покупная: ${fmtN(dozvBuyPrice(false,1))} сум`:'';
   setDozType('yes'); // default to Е-ПЕРМИТ
   // Show TIR buy price on new TIR modal
   const ntPreview=document.getElementById('nt-buy-preview');
@@ -5156,7 +5173,8 @@ async function _saveDozNewImpl() {
   }
   // Цена: если галочка — ручная, иначе из настроек
   const useCustom = document.getElementById('nd-custom-price-check').checked;
-  const settingsPrice=epermit?(BUY_PRICES.epermit||0):(BUY_PRICES.paper||0);
+  const appCount=parseInt((document.getElementById('nd-app-count')||{}).value)||1;
+  const settingsPrice=dozvBuyPrice(epermit, appCount);
   const buyPrice = useCustom
     ? numVal('nd-buy-price')
     : settingsPrice;
@@ -5174,7 +5192,7 @@ async function _saveDozNewImpl() {
   DOZV.push(newDoz);
   if(buyPrice>0){
     const kassaRecord = { company_id:CURRENT_PROFILE.company_id, wallet:buyWallet, type:'expense', date:rec,
-      category:'dozv_buy', to_name:'МИНТРАНС', description:`Покупка дозвола ${num} (${country}${epermit?' Е-ПЕРМИТ':''})`, amount:buyPrice };
+      category:'dozv_buy', to_name:'МИНТРАНС', description:`Покупка дозвола ${num} (${country}${epermit?' Е-ПЕРМИТ':''})${!useCustom&&appCount>1?' · заявка на '+appCount:''}`, amount:buyPrice };
     const { data:kData, error:kErr } = await sbClient.from('kassa').insert(kassaRecord).select().single();
     if (!kErr) KASSA.push(mapKassaFromDb(kData));
     toast(`Дозвол ${num} добавлен · Списано с ${walletName(buyWallet)}: ${fmtN(buyPrice)} сум`);
@@ -10146,6 +10164,26 @@ function walletOptionsHtml(selected){
     .map(w=>`<option value="${w.id}"${w.id===selected?' selected':''}>${w.icon||'💰'} ${w.name}</option>`).join('');
 }
 
+// Закупочная цена дозвола (шаг 4, 2026-12-03): как считает МИНТРАНС — за каждый дозвол
+// dozvPct% от БРВ + за рассмотрение заявки appPct% от БРВ, делённые на число дозволов в
+// заявке (1 дозвол = 35% БРВ = 154 000 при БРВ 440 000; 2 = 132 000; 3 = 124 667).
+// Если БРВ в настройках не указан — как раньше, фиксированная цена (paper/epermit).
+function dozvBuyPrice(epermit, n){
+  const brv=Number(BUY_PRICES.brv)||0;
+  if(brv>0){
+    const dp=BUY_PRICES.dozvPct!=null?Number(BUY_PRICES.dozvPct):25, ap=BUY_PRICES.appPct!=null?Number(BUY_PRICES.appPct):10;
+    return Math.round(brv*dp/100 + brv*ap/100/Math.max(1,n||1));
+  }
+  return epermit?(BUY_PRICES.epermit||0):(BUY_PRICES.paper||0);
+}
+function renderBrvPreview(){
+  const el=document.getElementById('buy-brv-preview'); if(!el) return;
+  const pct=id=>parseFloat(String((document.getElementById(id)||{}).value||'').replace(',','.'));
+  const brv=numVal('buy-brv'), dp=pct('buy-dozv-pct'), ap=pct('buy-app-pct');
+  if(!(brv>0)||isNaN(dp)||isNaN(ap)){ el.innerHTML='<span style="color:var(--text3)">Укажите БРВ и проценты — здесь появится цена дозвола по заявкам.</span>'; return; }
+  const p=n=>Math.round(brv*dp/100+brv*ap/100/n);
+  el.innerHTML=[1,2,3].map(n=>`заявка на ${n}: <b>${fmtN(p(n))}</b> за дозвол`).join(' · ');
+}
 function renderTirBuyPrices(){
   const block=document.getElementById('tir-buy-prices-block');
   if(!block) return;
@@ -10155,6 +10193,10 @@ function renderTirBuyPrices(){
     style="width:100%;padding:6px 8px;border:1px solid var(--border2);border-radius:var(--radius);font-family:var(--mono);font-size:13px"></div>`).join('');
   setNumVal('buy-epermit', BUY_PRICES.epermit||0);
   setNumVal('buy-paper', BUY_PRICES.paper||0);
+  setNumVal('buy-brv', BUY_PRICES.brv||0);
+  const dpEl=document.getElementById('buy-dozv-pct'); if(dpEl) dpEl.value=BUY_PRICES.dozvPct!=null?BUY_PRICES.dozvPct:25;
+  const apEl=document.getElementById('buy-app-pct'); if(apEl) apEl.value=BUY_PRICES.appPct!=null?BUY_PRICES.appPct:10;
+  renderBrvPreview();
   const tirWEl=document.getElementById('buy-tir-wallet');
   if(tirWEl) tirWEl.innerHTML=walletOptionsHtml(BUY_PRICES.tirWallet||'bank');
   const dozvWEl=document.getElementById('buy-dozv-wallet');
@@ -10170,6 +10212,11 @@ function saveTirBuyPrices(){
 function saveDozBuyPrices(){
   BUY_PRICES.epermit=numVal('buy-epermit');
   BUY_PRICES.paper=numVal('buy-paper');
+  BUY_PRICES.brv=numVal('buy-brv')||0;
+  const pct=id=>parseFloat(String((document.getElementById(id)||{}).value||'').replace(',','.'));
+  const dp=pct('buy-dozv-pct'), ap=pct('buy-app-pct');
+  if(BUY_PRICES.brv>0&&(isNaN(dp)||isNaN(ap)||dp<0||ap<0||dp>100||ap>100)){ alert('Проценты — числа от 0 до 100'); return; }
+  BUY_PRICES.dozvPct=isNaN(dp)?25:dp; BUY_PRICES.appPct=isNaN(ap)?10:ap;
   BUY_PRICES.dozvWallet=document.getElementById('buy-dozv-wallet')?.value||'bank';
   sv('mm_buy_prices',BUY_PRICES); saveCompanySettings(); toast('Покупные цены ДОЗВОЛ сохранены');
 }
