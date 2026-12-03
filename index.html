@@ -9626,33 +9626,87 @@ function vatPrevCredits(month){
 }
 function vatCalc(rows, month){
   const pc=currentPcts(month+'-28'), main=mainOwner(), t={};
-  OWNERS.forEach(o=>t[o.id]={out:0,in:0});
-  const total={out:0,in:0}; let unassigned=0, unassignedVat=0;
+  OWNERS.forEach(o=>t[o.id]={out:0,in:0,netOut:0,netIn:0});
+  const total={out:0,in:0,netOut:0,netIn:0}; let unassigned=0, unassignedVat=0;
+  const add=(x,r,k)=>{ x[r.dir]+=r.vat*k; x[r.dir==='out'?'netOut':'netIn']+=r.net*k; };
   rows.forEach(r=>{
-    if(!r.vat) return; total[r.dir]+=r.vat;
+    add(total,r,1);
     if(!r.assign){ unassigned++; unassignedVat+=r.vat; return; }
-    if(r.assign==='shared'){ OWNERS.forEach(o=>{ const p=pc?(pc.p[o.id]||0):(o.id===main.id?100:0); t[o.id][r.dir]+=r.vat*p/100; }); }
-    else if(t[r.assign]) t[r.assign][r.dir]+=r.vat;
+    if(r.assign==='shared'){ OWNERS.forEach(o=>{ const p=pc?(pc.p[o.id]||0):(o.id===main.id?100:0); add(t[o.id],r,p/100); }); }
+    else if(t[r.assign]) add(t[r.assign],r,1);
   });
   const prev=vatPrevCredits(month);
   OWNERS.forEach(o=>{ const x=t[o.id]; x.net=x.out-x.in; x.creditPrev=prev[o.id]||0; const b=x.net-x.creditPrev; x.pay=Math.max(0,b); x.credit=Math.max(0,-b); });
   return {t, total, unassigned, unassignedVat, pc};
 }
+let VAT_SEL='', VAT_DIRTY=false;
+const VAT_MON=['янв','фев','мар','апр','май','июн','июл','авг','сен','окт','ноя','дек'];
+function vatMonthLabel(m){ return VAT_MON[+m.slice(5)-1]+' '+m.slice(0,4); }
+function vatMonthList(){
+  const out=new Set(), d=new Date(todayStr+'T00:00:00');
+  for(let i=11;i>=0;i--){ const x=new Date(d.getFullYear(), d.getMonth()-i, 1); out.add(x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')); }
+  VAT_MONTHS.forEach(m=>out.add(m.month));
+  return [...out].sort();
+}
+// цвета: каждому собственнику свой, «общая» — фиолетовая
+function vatColor(id){ if(id==='shared') return '#7c3aed'; const pal=['#2563eb','#16a34a','#ea580c','#0891b2']; const i=OWNERS.findIndex(o=>o.id===id); return pal[i<0?0:i%pal.length]; }
 async function openVatRegistry(){
   const res=await sbClient.from('mm_vat_months').select('*').order('month');
   if(res.error){ alert('Не удалось загрузить: '+res.error.message); return; }
   VAT_MONTHS=res.data||[];
-  if(!VAT_MONTH){ const last=VAT_MONTHS[VAT_MONTHS.length-1]; VAT_MONTH=last?{...last}:null; }
-  renderVatRegistry();
+  if(!VAT_SEL){ const last=VAT_MONTHS[VAT_MONTHS.length-1]; const d=new Date(todayStr+'T00:00:00'); const p=new Date(d.getFullYear(), d.getMonth()-1, 1);
+    VAT_SEL=last?last.month:p.getFullYear()+'-'+String(p.getMonth()+1).padStart(2,'0'); }
+  vatSelectMonth(VAT_SEL);
   openModal('modal-vat');
 }
 function vatSelectMonth(m){
+  if(m===VAT_SEL&&VAT_DIRTY) return renderVatRegistry();   // тот же месяц — не терять несохранённое
+  if(VAT_DIRTY&&!confirm('Разметка за '+vatMonthLabel(VAT_SEL)+' не сохранена. Перейти без сохранения?')) return;
+  VAT_DIRTY=false; VAT_SEL=m;
   const x=VAT_MONTHS.find(v=>v.month===m); VAT_MONTH=x?{...x, rows:(x.rows||[]).map(r=>({...r}))}:null; renderVatRegistry();
+}
+function renderVatRegistry(){
+  const body=document.getElementById('vat-body'); if(!body) return;
+  const st=shareStart();
+  const months=`<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px;">${vatMonthList().map(m=>{ const s=VAT_MONTHS.find(v=>v.month===m);
+    return `<button class="btn xs ${m===VAT_SEL?'primary':''}" onclick="vatSelectMonth('${m}')" title="${s?(s.status==='confirmed'?'подтверждён':'сохранён'):'реестр не загружен'}">${vatMonthLabel(m)}${s?(s.status==='confirmed'?' ✅':' 💾'):''}</button>`; }).join('')}</div>`;
+  const load=`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+    <b style="font-size:14px;">${vatMonthLabel(VAT_SEL)}</b>
+    ${!VAT_MONTH||VAT_MONTH.status!=='confirmed'?`<label class="btn ${VAT_MONTH?'':'primary'}" style="cursor:pointer;">📂 ${VAT_MONTH?'Загрузить заново':'Загрузить реестр (Excel)'}<input type="file" accept=".xlsx" style="display:none;" onchange="vatLoadFile(event)"></label>`:''}
+    ${VAT_MONTH&&VAT_MONTH.file_name?`<span style="font-size:11px;color:var(--text3);">файл: ${escapeHtml(VAT_MONTH.file_name)}</span>`:''}
+    ${VAT_MONTH&&!VAT_MONTH.id?'<span class="tag amber">не сохранено</span>':''}</div>`;
+  if(!VAT_MONTH){ body.innerHTML=months+load+`<div class="info-box">За ${vatMonthLabel(VAT_SEL)} реестр не загружен. Загрузите Excel-отчёт по НДС от бухгалтера (с реестрами входящих и исходящих счёт-фактур).</div>`; vatFoot(); return; }
+  const M=VAT_MONTH, c=vatCalc(M.rows, M.month), main=mainOwner(), done=M.status==='confirmed';
+  const choices=[...OWNERS.map(o=>({id:o.id, label:o.name.split(' ')[0]})), {id:'shared', label:'Общая'}];
+  const btns=(r,i)=>choices.map(ch=>{ const on=r.assign===ch.id, col=vatColor(ch.id);
+    if(done&&!on) return '';
+    return `<button class="btn xs" ${done?'disabled':`onclick="vatSetAssign(${i},'${ch.id}')"`} style="border-color:${col};${on?`background:${col};color:#fff;`:`color:${col};background:transparent;`}">${escapeHtml(ch.label)}</button>`; }).join(' ');
+  const list=M.rows.map((r,i)=>({r,i}));
+  const tr=({r,i})=>`<tr style="${r.assign?`box-shadow:inset 4px 0 0 ${vatColor(r.assign)};`:''}"><td>${fmt(r.date)}</td><td>${r.dir==='out'?'<span class="tag green">продажа</span>':'<span class="tag blue">покупка</span>'}</td>
+    <td>${escapeHtml(r.name)}<div style="font-size:10.5px;color:var(--text3);">СТИР ${escapeHtml(r.stir)} · № ${escapeHtml(r.num)}</div></td>
+    <td style="text-align:right;font-family:var(--mono);">${fmtN(r.net)}</td><td style="text-align:right;font-family:var(--mono);font-weight:600;${r.vat?'':'color:var(--text3);font-weight:400;'}">${r.vat?fmtN(r.vat):'0'}</td>
+    <td style="white-space:nowrap;">${btns(r,i)}${r.auto?`<div style="font-size:10.5px;color:var(--text3);">${escapeHtml(r.auto)}</div>`:''}</td></tr>`;
+  const sec=(title,l)=>l.length?`<tr style="background:var(--surface2);"><td colspan="6" style="font-weight:600;">${title} (${l.length})</td></tr>`+l.map(tr).join(''):'';
+  const mmNet=c.total.out-c.total.in;
+  const cell=v=>`<td style="text-align:right">${v?fmtN(v):'—'}</td>`;
+  const sum=`<table class="tbl" style="font-size:12px;margin-bottom:10px;"><thead><tr><th>Собственник</th><th style="text-align:right">НДС с продаж</th><th style="text-align:right">НДС к зачёту</th><th style="text-align:right">Итог НДС</th><th style="text-align:right">Зачёт с прошлых мес.</th><th style="text-align:right">НДС к уплате</th><th style="text-align:right">Зачёт дальше</th><th style="text-align:right" title="для предварительной прибыли">Продажи без НДС</th><th style="text-align:right" title="для предварительной прибыли">Покупки без НДС</th></tr></thead><tbody>
+    ${OWNERS.map(o=>{ const x=c.t[o.id]; return `<tr><td><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${vatColor(o.id)};margin-right:5px;"></span>${escapeHtml(o.name)}${o.isMain?' ⭐':''}</td>${cell(x.out)}${cell(x.in)}
+      <td style="text-align:right;color:${x.net<0?'var(--green)':''}">${fmtN(x.net)}</td>${cell(x.creditPrev)}
+      <td style="text-align:right;font-weight:700;">${fmtN(x.pay)}${!o.isMain&&x.pay?`<div style="font-size:10.5px;color:var(--text3);font-weight:400;">→ в долю ${escapeHtml(main.name)}</div>`:''}</td>${cell(x.credit)}${cell(x.netOut)}${cell(x.netIn)}</tr>`; }).join('')}
+    <tr style="background:var(--surface2);font-weight:600;"><td>ММ в целом по реестру</td>${cell(c.total.out)}${cell(c.total.in)}<td colspan="4" style="text-align:right">${mmNet>=0?'к уплате '+fmtN(mmNet):'минус '+fmtN(-mmNet)+' — остаётся предоплатой в ГНИ'}</td>${cell(c.total.netOut)}${cell(c.total.netIn)}</tr></tbody></table>`;
+  const warn=(c.unassigned?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Не указано чьё: <b>${c.unassigned}</b> счёт-фактур${c.unassignedVat?`, НДС ${fmtN(c.unassignedVat)}`:''}. Итоги неполные.</span></div>`:'')+
+    (M.month<st.slice(0,7)?`<div class="info-box" style="margin-bottom:8px;">🧪 Тренировка: доли начинаются с ${fmt(st)}, поэтому за ${vatMonthLabel(M.month)} деньги между долями не переводятся — только разбор и итоги.</div>`:'')+
+    (done?`<div class="info-box" style="margin-bottom:8px;">✅ Месяц подтверждён — изменить нельзя.</div>`:'');
+  body.innerHTML=months+load+warn+sum+
+    `<div style="font-size:11.5px;color:var(--text3);margin-bottom:6px;">«Общая» делится по %: ${c.pc?OWNERS.map(o=>o.name+' '+(c.pc.p[o.id]||0)+'%').join(' / '):'проценты не заданы — вся общая часть у Исмата'}. Минусовой НДС не возвращается — переносится зачётом на следующий месяц (как предоплата в ГНИ). Счета без НДС тоже размечайте — они нужны для прибыли. Выбор запоминается по СТИР фирмы.</div>
+    <table class="tbl" style="font-size:12px;"><thead><tr><th>Дата</th><th></th><th>Фирма</th><th style="text-align:right">Без НДС</th><th style="text-align:right">НДС</th><th>Чей</th></tr></thead><tbody>
+    ${sec('Не указано чьё', list.filter(x=>!x.r.assign))}${sec('Продажи', list.filter(x=>x.r.assign&&x.r.dir==='out'))}${sec('Покупки', list.filter(x=>x.r.assign&&x.r.dir==='in'))}
+    </tbody></table>`;
+  vatFoot();
 }
 function vatLoadFile(event){
   const file=event.target.files[0]; event.target.value=''; if(!file) return;
-  const month=(document.getElementById('vat-month')||{}).value;
-  if(!month){ alert('Сначала выберите месяц, за который этот реестр.'); return; }
+  const month=VAT_SEL; if(!month) return;
   const saved=VAT_MONTHS.find(v=>v.month===month);
   if(saved&&saved.status==='confirmed'){ alert('НДС за этот месяц уже подтверждён — загрузить заново нельзя.'); return; }
   const reader=new FileReader();
@@ -9667,7 +9721,7 @@ function vatLoadFile(event){
         if(o&&o.assign){ r.assign=o.assign; r.auto=o.auto||''; } else Object.assign(r, vatAutoAssign(r));
       });
       const bad=rows.filter(r=>r.date&&r.date.slice(0,7)!==month).length;
-      VAT_MONTH={...(saved||{}), month, rows, status:'draft', file_name:file.name};
+      VAT_MONTH={...(saved||{}), month, rows, status:'draft', file_name:file.name}; VAT_DIRTY=true;
       renderVatRegistry();
       if(bad) toast(`⚠️ ${bad} счёт-фактур с датой не из ${month} — проверьте месяц`);
     }catch(err){ alert('Не удалось прочитать файл: '+err.message); }
@@ -9675,46 +9729,10 @@ function vatLoadFile(event){
   reader.readAsArrayBuffer(file);
 }
 function vatSetAssign(i, val){
-  const r=VAT_MONTH.rows[i]; r.assign=val; r.auto='';
+  const r=VAT_MONTH.rows[i]; r.assign=val; r.auto=''; VAT_DIRTY=true;
   // та же фирма в других ещё не размеченных строках — так же
-  VAT_MONTH.rows.forEach(x=>{ if(x!==r&&!x.assign&&x.vat&&x.stir===r.stir&&val){ x.assign=val; x.auto='как выше'; } });
+  VAT_MONTH.rows.forEach(x=>{ if(x!==r&&!x.assign&&x.stir===r.stir&&val){ x.assign=val; x.auto='как выше'; } });
   renderVatRegistry();
-}
-function renderVatRegistry(){
-  const body=document.getElementById('vat-body'); if(!body) return;
-  const st=shareStart();
-  const monthSel=`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
-    <label style="font-size:12px;">Месяц: <input type="month" id="vat-month" value="${VAT_MONTH?VAT_MONTH.month:''}" style="padding:4px 6px;"></label>
-    <label class="btn primary" style="cursor:pointer;">📂 Загрузить реестр (Excel)<input type="file" accept=".xlsx" style="display:none;" onchange="vatLoadFile(event)"></label>
-    ${VAT_MONTHS.length?`<span style="font-size:12px;color:var(--text3);">Сохранённые:</span> ${VAT_MONTHS.map(m=>`<button class="btn xs ${VAT_MONTH&&VAT_MONTH.month===m.month?'primary':''}" onclick="vatSelectMonth('${m.month}')">${m.month}${m.status==='confirmed'?' ✅':''}</button>`).join(' ')}`:''}
-  </div>`;
-  if(!VAT_MONTH){ body.innerHTML=monthSel+`<div class="info-box">Выберите месяц и загрузите Excel-отчёт по НДС, который сдаёт бухгалтер (с реестрами входящих и исходящих счёт-фактур).</div>`; vatFoot(); return; }
-  const M=VAT_MONTH, c=vatCalc(M.rows, M.month), main=mainOwner(), done=M.status==='confirmed';
-  const opt=(r,i)=>done?`<b>${r.assign==='shared'?'Общая':escapeHtml(ownerName(r.assign))}</b>`:
-    `<select onchange="vatSetAssign(${i},this.value)" style="font-size:12px;padding:3px;${r.assign?'':'border-color:var(--amber);'}"><option value="">— чей? —</option>${OWNERS.map(o=>`<option value="${o.id}" ${r.assign===o.id?'selected':''}>${escapeHtml(o.name)}</option>`).join('')}<option value="shared" ${r.assign==='shared'?'selected':''}>Общая (по %)</option></select>`;
-  const withVat=M.rows.map((r,i)=>({r,i})).filter(x=>x.r.vat);
-  const noVat=M.rows.filter(r=>!r.vat);
-  const tr=({r,i})=>`<tr><td>${fmt(r.date)}</td><td>${r.dir==='out'?'<span class="tag green">продажа</span>':'<span class="tag blue">покупка</span>'}</td>
-    <td>${escapeHtml(r.name)}<div style="font-size:10.5px;color:var(--text3);">СТИР ${escapeHtml(r.stir)} · № ${escapeHtml(r.num)}</div></td>
-    <td style="text-align:right;font-family:var(--mono);">${fmtN(r.net)}</td><td style="text-align:right;font-family:var(--mono);font-weight:600;">${fmtN(r.vat)}</td>
-    <td>${opt(r,i)}${r.auto?`<div style="font-size:10.5px;color:var(--text3);">${escapeHtml(r.auto)}</div>`:''}</td></tr>`;
-  const sec=(title,list)=>list.length?`<tr style="background:var(--surface2);"><td colspan="6" style="font-weight:600;">${title} (${list.length})</td></tr>`+list.map(tr).join(''):'';
-  const mmNet=c.total.out-c.total.in;
-  const sum=`<table class="tbl" style="font-size:12.5px;margin-bottom:10px;"><thead><tr><th>Собственник</th><th style="text-align:right">НДС с продаж</th><th style="text-align:right">НДС к зачёту</th><th style="text-align:right">Итог месяца</th><th style="text-align:right">Зачёт с прошлых мес.</th><th style="text-align:right">К уплате</th><th style="text-align:right">Зачёт дальше</th></tr></thead><tbody>
-    ${OWNERS.map(o=>{ const x=c.t[o.id]; return `<tr><td>${escapeHtml(o.name)}${o.isMain?' ⭐':''}</td><td style="text-align:right">${fmtN(x.out)}</td><td style="text-align:right">${fmtN(x.in)}</td>
-      <td style="text-align:right;color:${x.net<0?'var(--green)':''}">${fmtN(x.net)}</td><td style="text-align:right">${x.creditPrev?fmtN(x.creditPrev):'—'}</td>
-      <td style="text-align:right;font-weight:700;">${fmtN(x.pay)}${!o.isMain&&x.pay?`<div style="font-size:10.5px;color:var(--text3);font-weight:400;">→ в долю ${escapeHtml(main.name)}</div>`:''}</td><td style="text-align:right">${x.credit?fmtN(x.credit):'—'}</td></tr>`; }).join('')}
-    <tr style="background:var(--surface2);font-weight:600;"><td>ММ в целом по реестру</td><td style="text-align:right">${fmtN(c.total.out)}</td><td style="text-align:right">${fmtN(c.total.in)}</td><td colspan="4" style="text-align:right">${mmNet>=0?'к уплате '+fmtN(mmNet):'минус '+fmtN(-mmNet)+' — остаётся предоплатой в ГНИ'}</td></tr></tbody></table>`;
-  const warn=(c.unassigned?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Не указано чьё: <b>${c.unassigned}</b> счёт-фактур, НДС ${fmtN(c.unassignedVat)}. Итоги неполные.</span></div>`:'')+
-    (M.month<st.slice(0,7)?`<div class="info-box" style="margin-bottom:8px;">🧪 Тренировка: доли начинаются с ${fmt(st)}, поэтому за ${M.month} деньги между долями не переводятся — только разбор и итоги.</div>`:'')+
-    (done?`<div class="info-box" style="margin-bottom:8px;">✅ Месяц подтверждён — изменить нельзя.</div>`:'');
-  body.innerHTML=monthSel+warn+sum+
-    `<div style="font-size:11.5px;color:var(--text3);margin-bottom:6px;">«Общая» делится по %: ${c.pc?OWNERS.map(o=>o.name+' '+(c.pc.p[o.id]||0)+'%').join(' / '):'проценты не заданы — вся общая часть у Исмата'}. Минусовой итог не возвращается — переносится зачётом на следующий месяц (как предоплата в ГНИ). Выбор запоминается по СТИР фирмы.</div>
-    <table class="tbl" style="font-size:12px;"><thead><tr><th>Дата</th><th></th><th>Фирма</th><th style="text-align:right">Без НДС</th><th style="text-align:right">НДС</th><th>Чей</th></tr></thead><tbody>
-    ${sec('Не указано чьё', withVat.filter(x=>!x.r.assign))}${sec('Продажи', withVat.filter(x=>x.r.assign&&x.r.dir==='out'))}${sec('Покупки', withVat.filter(x=>x.r.assign&&x.r.dir==='in'))}
-    ${noVat.length?`<tr><td colspan="6" style="font-size:11.5px;color:var(--text3);">Без НДС — на расчёт не влияют: ${noVat.length} шт. на ${fmtN(noVat.reduce((s,r)=>s+r.net,0))} сум (${escapeHtml([...new Set(noVat.map(r=>r.name))].slice(0,6).join(', '))}${new Set(noVat.map(r=>r.name)).size>6?'…':''})</td></tr>`:''}
-    </tbody></table>`;
-  vatFoot();
 }
 function vatFoot(){
   const f=document.getElementById('vat-foot'); if(!f) return;
@@ -9732,11 +9750,11 @@ async function vatSaveDraft(){
   if(res.error){ alert('Не удалось сохранить: '+res.error.message); return; }
   // запомнить выбор по СТИР (кроме Ангрена — он и так автоматически)
   const angren=SHARES.vatAngrenStir||['301015952']; SHARES.vatStir=SHARES.vatStir||{}; let mem=0;
-  M.rows.forEach(r=>{ if(r.vat&&r.assign&&!angren.includes(r.stir)&&SHARES.vatStir[r.stir]!==r.assign){ SHARES.vatStir[r.stir]=r.assign; mem++; } });
+  M.rows.forEach(r=>{ if(r.assign&&!angren.includes(r.stir)&&SHARES.vatStir[r.stir]!==r.assign){ SHARES.vatStir[r.stir]=r.assign; mem++; } });
   if(!SHARES.vatAngrenStir) SHARES.vatAngrenStir=angren;
   if(mem) await saveCompanySettings();
   VAT_MONTHS=VAT_MONTHS.filter(v=>v.month!==M.month).concat(res.data).sort((a,b)=>a.month<b.month?-1:1);
-  VAT_MONTH={...res.data, rows:res.data.rows.map(r=>({...r}))};
+  VAT_MONTH={...res.data, rows:res.data.rows.map(r=>({...r}))}; VAT_DIRTY=false;
   renderVatRegistry(); toast('НДС за '+M.month+' сохранён'+(c.unassigned?` (не указано чьё: ${c.unassigned})`:''));
 }
 async function vatDeleteDraft(){
@@ -9744,7 +9762,7 @@ async function vatDeleteDraft(){
   if(!confirm('Удалить черновик НДС за '+M.month+'? Запомненные фирмы останутся.')) return;
   const res=await sbClient.from('mm_vat_months').delete().eq('id',M.id);
   if(res.error){ alert('Не удалось удалить: '+res.error.message); return; }
-  VAT_MONTHS=VAT_MONTHS.filter(v=>v.id!==M.id); VAT_MONTH=null; renderVatRegistry();
+  VAT_MONTHS=VAT_MONTHS.filter(v=>v.id!==M.id); VAT_MONTH=null; VAT_DIRTY=false; renderVatRegistry();
 }
 // ---- Подсказки «чьи деньги» (шаг 6б) ----
 // Возвращает {parts:[{owner_id, amount}], why, sure} или null. Ничего не размечает само —
