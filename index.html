@@ -874,6 +874,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
           <button class="vt-btn" id="transport-view-list" onclick="setTransportView('list',this)" title="Список">≡</button>
         </div>
         <button class="btn" onclick="exportNdflReport()" title="Арендованный транспорт — арендодатель, ПИНФЛ, договор, цена">🧾 Отчёт по аренде (НДФЛ)</button>
+        <button class="btn" onclick="openRentTaxReport()" title="НДФЛ с аренды имущества: договоры аренды (не ссуды), база — не ниже минимальной цены">🧮 НДФЛ с аренды</button>
         <button class="btn" onclick="exportDepreciationReport()" title="Собственный транспорт — балансовая стоимость">📉 Отчёт по амортизации</button>
         <button class="btn" onclick="exportAsmapReport()" title="Только транспорт с галочкой «Допущен к TIR»">📋 Список для АСМАП</button>
         <button class="btn primary" onclick="openModal('modal-add-transport')">+ Добавить транспорт</button>
@@ -2182,8 +2183,8 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
           <div class="form-row"><label>№ договора аренды</label><input type="text" id="at-contract-num" placeholder="№ 25/2026"></div>
           <div class="form-row"><label>Статус договора</label>
             <select id="at-contract-status">
-              <option value="active">Действует</option>
-              <option value="free">Текин (бесплатно)</option>
+              <option value="active">Действует — аренда (платная, НДФЛ с аренды)</option>
+              <option value="free">Ссуда — текин (безвозмездно, без НДФЛ)</option>
               <option value="terminated">Расторгнут</option>
               <option value="sold">Продан</option>
             </select>
@@ -3111,6 +3112,13 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- УПРАВЛЕНИЕ КОШЕЛЬКАМИ -->
+<div class="overlay" id="modal-rent-tax">
+  <div class="modal" style="max-width:900px;">
+    <div class="modal-head"><h3>🧮 НДФЛ с аренды имущества — в месяц</h3><span class="modal-close" onclick="closeModal('modal-rent-tax')">×</span></div>
+    <div class="modal-body" id="rent-tax-body"></div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-rent-tax')">Закрыть</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-payroll">
   <div class="modal" style="max-width:820px;">
     <div class="modal-head"><h3>🧾 НДФЛ и ЕСП сотрудников — в месяц</h3><span class="modal-close" onclick="closeModal('modal-payroll')">×</span></div>
@@ -9435,10 +9443,68 @@ function openPayrollReport(){
   document.getElementById('payroll-body').innerHTML=html;
   document.getElementById('modal-payroll').classList.add('open');
 }
-// Подсказка для платёжки налогов с Р/С: делить по отчёту (доля каждого собственника)
+// ================= НДФЛ С АРЕНДЫ ИМУЩЕСТВА (2026-12-03) =================
+// Считается только по договорам АРЕНДЫ: транспорт «Аренда» со статусом договора «Действует».
+// «Текин» = ссуда (безвозмездно) — налога нет; «Расторгнут»/«Продан» — тоже нет.
+// Поле «ММ/Аренда» не меняется (на нём сроки, АСМАП, отчёты, боты) — проверено 2026-12-03.
+// База = большее из цены по договору и минимальной цены по виду транспорта (так считает
+// налоговая — иначе доначисление). За чей счёт: арендодатель-собственник — его доля;
+// арендодатель-арендатор/другой — Исмат (покрывает из плана).
+function rentTaxSettings(){ const r=(SHARES&&SHARES.rentTax)||{}; return {rate:Number(r.rate??12), min:r.min||{}}; }
+function rentTaxCalc(){
+  const st=rentTaxSettings(), main=OWNERS.find(o=>o.isMain)||OWNERS[0]||{};
+  const rented=TRANSPORT.filter(t=>t.owner==='Аренда'&&t.active!==false);
+  const lease=rented.filter(t=>(t.contractStatus||'active')==='active');
+  const rows=lease.map(t=>{
+    const kg=t.respId?KONTRAGENTY.find(k=>k.id===t.respId):null;
+    const o=kg?OWNERS.find(x=>x.kontragentId&&x.kontragentId===kg.id):null;
+    const price=Number(t.contractPrice)||0, min=Number(st.min[t.type])||0, base=Math.max(price,min);
+    const warn=[];
+    if(!price) warn.push('нет цены в договоре');
+    else if(min&&price<min) warn.push(`договор ${fmtN(price)} ниже минимума ${fmtN(min)} — риск доначисления`);
+    if(!min) warn.push('нет минимальной цены для «'+t.type+'» в настройках');
+    if(!kg) warn.push('не указан арендодатель');
+    else if(!kg.pinfl) warn.push('нет ПИНФЛ арендодателя');
+    if(!t.contractNum) warn.push('нет № договора');
+    if(t.contract_end&&isExp(t.contract_end)) warn.push('договор истёк');
+    return {t, kg, ownerId:o?o.id:main.id, payer:o?o.name:'Исмат', lessor:kg?kg.name:'— не указан —', price, min, base, tax:Math.round(base*st.rate/100), warn};
+  });
+  const loans=rented.filter(t=>t.contractStatus==='free').length;
+  return {rows, loans, settings:st};
+}
+function openRentTaxReport(){
+  const {rows, loans, settings}=rentTaxCalc();
+  const types=[...new Set(TRANSPORT.filter(t=>t.owner==='Аренда').map(t=>t.type))].sort();
+  const groups={}; rows.forEach(r=>{ (groups[r.lessor]=groups[r.lessor]||[]).push(r); });
+  const byOwner={}; rows.forEach(r=>{ byOwner[r.ownerId]=(byOwner[r.ownerId]||0)+r.tax; });
+  const total=rows.reduce((s,r)=>s+r.tax,0), warnCount=rows.filter(r=>r.warn.length).length;
+  document.getElementById('rent-tax-body').innerHTML=`
+    <div class="info-box" style="margin-bottom:10px;">Договоров аренды (действуют): <b>${rows.length}</b> · на ссуде (текин): <b>${loans}</b> · НДФЛ в месяц: <b>${fmtN(total)}</b> сум${warnCount?` · ⚠️ с замечаниями: <b>${warnCount}</b>`:''}<br>
+      <span style="font-size:11px;color:var(--text3);">Чтобы перевести машину на ссуду — в карточке транспорта статус договора «Ссуда — текин». Налог по ней перестанет считаться.</span></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px;padding:8px;background:var(--surface2);border-radius:var(--radius);">
+      <div class="form-row" style="margin:0;"><label style="font-size:11px;">Ставка НДФЛ, %</label><input type="text" id="rt-rate" value="${settings.rate}" style="width:60px;"></div>
+      ${types.map(tp=>`<div class="form-row" style="margin:0;"><label style="font-size:11px;">Мин. аренда: ${escapeHtml(tp)}, сум/мес</label><input type="text" class="fmt-money rt-min" data-type="${escapeHtml(tp)}" value="${settings.min[tp]?formatNumberSpaces(String(settings.min[tp])):''}" style="width:120px;"></div>`).join('')}
+      <button class="btn sm green-btn" onclick="saveRentTaxSettings()">💾 Сохранить</button>
+    </div>
+    <table class="tbl" style="font-size:12px;"><thead><tr><th>Арендодатель / транспорт</th><th style="text-align:right">По договору</th><th style="text-align:right">Минимум</th><th style="text-align:right">База</th><th style="text-align:right">НДФЛ</th><th>Замечания</th></tr></thead><tbody>
+    ${Object.entries(groups).sort((a,b)=>a[0].localeCompare(b[0])).map(([lessor,list])=>`
+      <tr style="background:var(--surface2);font-weight:600;"><td>${escapeHtml(lessor)} <span style="font-weight:400;color:var(--text3);font-size:11px;">— платит: ${escapeHtml(list[0].payer)}</span></td><td></td><td></td><td style="text-align:right">${fmtN(list.reduce((s,r)=>s+r.base,0))}</td><td style="text-align:right">${fmtN(list.reduce((s,r)=>s+r.tax,0))}</td><td></td></tr>
+      ${list.map(r=>`<tr><td style="padding-left:18px;">${escapeHtml(r.t.type)} ${escapeHtml(r.t.callsign||'')} <span style="color:var(--text3)">${escapeHtml(r.t.plate||'')}</span></td><td style="text-align:right">${r.price?fmtN(r.price):'—'}</td><td style="text-align:right">${r.min?fmtN(r.min):'—'}</td><td style="text-align:right">${fmtN(r.base)}</td><td style="text-align:right">${fmtN(r.tax)}</td><td style="font-size:11px;color:${r.warn.length?'var(--amber)':'var(--green)'}">${r.warn.length?escapeHtml(r.warn.join('; ')):'✓'}</td></tr>`).join('')}`).join('')||'<tr><td colspan="6" style="text-align:center;color:var(--text3);padding:14px;">Действующих договоров аренды нет</td></tr>'}
+    </tbody></table>
+    ${OWNERS.length?`<div class="info-box" style="margin-top:10px;"><b>По долям на Р/С</b> (НДФЛ с аренды): ${OWNERS.map(o=>`${escapeHtml(o.name)} ${fmtN(byOwner[o.id]||0)}`).join(' · ')}</div>`:''}`;
+  document.getElementById('modal-rent-tax').classList.add('open');
+}
+async function saveRentTaxSettings(){
+  const rate=parseFloat(String(document.getElementById('rt-rate').value).replace(',','.'));
+  if(isNaN(rate)||rate<0||rate>100){ alert('Ставка — число от 0 до 100'); return; }
+  const min={}; document.querySelectorAll('.rt-min').forEach(el=>{ const v=parseFloat(unformatNumber(el.value)); if(v>0) min[el.dataset.type]=v; });
+  SHARES.rentTax={rate, min}; await saveCompanySettings(); openRentTaxReport(); toast('Сохранено');
+}
+// Подсказка для платёжки налогов с Р/С: делить по отчётам (НДФЛ+ЕСП зарплаты и НДФЛ с аренды)
 function payrollSplitParts(signed){
   const {rows}=payrollCalc(); const by={}; let tot=0;
   rows.filter(x=>x.payer&&x.salary>0).forEach(x=>{ const t=x.ndfl+x.esp; by[x.payer.ownerId]=(by[x.payer.ownerId]||0)+t; tot+=t; });
+  rentTaxCalc().rows.forEach(r=>{ by[r.ownerId]=(by[r.ownerId]||0)+r.tax; tot+=r.tax; });
   if(!tot) return null;
   let rest=signed; const ids=Object.keys(by);
   return ids.map((id,i)=>{ const a=i===ids.length-1?rest:Math.round(signed*by[id]/tot); rest-=a; return {owner_id:id, amount:a}; }).filter(p=>p.amount);
