@@ -2321,7 +2321,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
     <div class="modal-body">
       <div class="form-grid-2">
         <div class="form-row"><label>Кошелёк *</label>
-          <select id="exp-wallet">
+          <select id="exp-wallet" onchange="fillExpenseSources()">
             <option value="cash">💵 Наличные</option>
             <option value="card">💳 Картага</option>
             <option value="bank">🏦 Расчётный счёт</option>
@@ -2342,6 +2342,9 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
           <option value="transfer">🔄 Перевод между кошельками</option>
           <option value="other">📦 Прочее</option>
         </select>
+      </div>
+      <div class="form-row"><label>Из какого прихода (пачка) <span style="font-weight:400;color:var(--text3);">— необязательно, чтобы потом помнить, на что ушли деньги</span></label>
+        <select id="exp-source"><option value="">— не указано —</option></select>
       </div>
       <div class="form-row" id="exp-project-row" style="display:none;"><label>Проект *</label>
         <input type="text" id="exp-project" list="exp-project-list" placeholder="Название проекта"><datalist id="exp-project-list"></datalist>
@@ -3074,6 +3077,13 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- УПРАВЛЕНИЕ КОШЕЛЬКАМИ -->
+<div class="overlay" id="modal-wallet-lots">
+  <div class="modal">
+    <div class="modal-head"><h3 id="wallet-lots-title">Пачки</h3><span class="modal-close" onclick="closeModal('modal-wallet-lots')">×</span></div>
+    <div class="modal-body" id="wallet-lots-body"></div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-wallet-lots')">Закрыть</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-expense-cats">
   <div class="modal">
     <div class="modal-head"><h3>🏷 Мои категории расходов</h3><span class="modal-close" onclick="closeModal('modal-expense-cats')">×</span></div>
@@ -3364,7 +3374,7 @@ function mapKassaFromDb(r) {
     id: r.id, wallet: r.wallet, type: r.type, date: r.date||'', cat: r.category||'',
     from: r.from_name||'', to: r.to_name||'', desc: r.description||'', amount: Number(r.amount)||0,
     tripId: r.trip_id||'', tripExpId: r.trip_exp_id||'', maintenanceId: r.maintenance_id||'',
-    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'',
+    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'', sourceId: r.source_id||'',
     cancelled: !!r.cancelled, cancelReason: r.cancel_reason||'', cancelledAt: r.cancelled_at||'',
     reversesId: r.reverses_id||'', pairId: r.pair_id||'',
   };
@@ -4567,7 +4577,7 @@ function resetModalTextFields(modalId){
 function populateModal(id) {
   const modalsToReset=['modal-add-kontragent','modal-add-transport','modal-add-fleet','modal-new-dozv','modal-new-tir','modal-add-expense'];
   if(modalsToReset.includes(id)) resetModalTextFields(id);
-  if(id==='modal-add-expense') fillExpenseCats();
+  if(id==='modal-add-expense'){ fillExpenseCats(); fillExpenseSources(); }
 
   // Default dates
   ['nt-rec','nt-exp','tt-date','td-date','rt-office-date','ra-date','ro-date','rc-date','rm-date','ch-date','pay-date','vac-start','vac-end','wb-date','lb-date','poa-date','poa-exp','poa-hired','nd-rec','nd-exp','exp-date','kop-date','ak-date','kt-date']
@@ -9230,6 +9240,42 @@ async function _saveExchangeImpl(){
 }
 const saveExchange = guardDoubleSubmit('saveExchange', (...a)=>_saveExchangeImpl(...a));
 
+// ---- «Пачки» (шаг 5г, 0089): из какого прихода был расход ----
+// Пачка — приход в кошелёк (не отменённый, не сторно). Остаток = сумма − её неотменённые
+// расходы. Это подсказка для памяти; общий остаток кошелька считается как раньше.
+function lotLeft(lot){
+  return lot.amount-KASSA.filter(k=>k.sourceId===lot.id&&!k.cancelled).reduce((s,k)=>s+k.amount,0);
+}
+function walletLots(walletId){
+  return KASSA.filter(k=>k.wallet===walletId&&(k.type==='income'||k.type==='trip_payment')&&!k.cancelled&&k.cat!=='reversal')
+    .map(k=>({k, left:lotLeft(k)}))
+    .sort((a,b)=>(a.k.date<b.k.date?-1:1));
+}
+function lotTitle(k){ return `${fmt(k.date)} · ${k.from||k.desc||catLabel(k.cat)}`; }
+function fillExpenseSources(){
+  const sel=document.getElementById('exp-source'); if(!sel) return;
+  const w=(document.getElementById('exp-wallet')||{}).value;
+  const lots=walletLots(w).filter(x=>x.left>0);
+  sel.innerHTML='<option value="">— не указано —</option>'+lots.slice().reverse().map(x=>
+    `<option value="${x.k.id}">${escapeHtml(lotTitle(x.k))} — осталось ${fmtW(x.left,w)} из ${fmtW(x.k.amount,w)}</option>`).join('');
+}
+function openWalletLots(walletId){
+  const lots=walletLots(walletId);
+  const bal=kassaBalance(walletId);
+  const inLots=lots.reduce((s,x)=>s+Math.max(0,x.left),0);
+  const noSrc=KASSA.filter(k=>k.wallet===walletId&&(k.type==='expense'||k.type==='payout')&&!k.sourceId&&!k.cancelled&&k.cat!=='reversal').reduce((s,k)=>s+k.amount,0);
+  const open=lots.filter(x=>x.left>0).reverse(), done=lots.filter(x=>x.left<=0&&KASSA.some(k=>k.sourceId===x.k.id&&!k.cancelled)).reverse();
+  const spent=lot=>KASSA.filter(k=>k.sourceId===lot.id&&!k.cancelled).map(k=>`<div style="font-size:11.5px;color:var(--text2);padding-left:12px;">→ ${fmt(k.date)} · ${catLabel(k.cat)}${k.project?' ('+escapeHtml(k.project)+')':''}${k.desc?' · '+escapeHtml(k.desc):''}: <b>${fmtW(k.amount,walletId)}</b></div>`).join('');
+  const row=x=>`<div style="padding:8px;background:var(--surface2);border-radius:var(--radius);margin-bottom:6px;">
+    <div style="display:flex;justify-content:space-between;gap:8px;"><span>${escapeHtml(lotTitle(x.k))}</span><span style="white-space:nowrap;">осталось <b>${fmtW(Math.max(0,x.left),walletId)}</b> из ${fmtW(x.k.amount,walletId)}</span></div>${spent(x.k)}</div>`;
+  document.getElementById('wallet-lots-title').textContent=`${walletName(walletId)} — из каких денег остаток`;
+  document.getElementById('wallet-lots-body').innerHTML=`
+    <div class="info-box" style="margin-bottom:10px;">Остаток кошелька: <b>${fmtW(bal,walletId)}</b>. В открытых пачках: <b>${fmtW(inLots,walletId)}</b>. Расходов без указания пачки: <b>${fmtW(noSrc,walletId)}</b>.<br><span style="font-size:11px;color:var(--text3);">Расходы без пачки уменьшают остаток, но не видно, из каких денег они были — поэтому сумма в пачках может быть больше остатка.</span></div>
+    <div style="font-size:12px;font-weight:600;margin:6px 0;">Открытые пачки (${open.length})</div>${open.map(row).join('')||'<div style="color:var(--text3);font-size:12px;">нет</div>'}
+    ${done.length?`<div style="font-size:12px;font-weight:600;margin:12px 0 6px;">Полностью потраченные (${done.length})</div>${done.map(row).join('')}`:''}`;
+  document.getElementById('modal-wallet-lots').classList.add('open');
+}
+
 // ---- Свои категории расходов (шаг 5б) ----
 // Встроенные (EXP_CATS) остаются; свои — из настроек компании, показываются первыми.
 function catLabel(id){
@@ -9314,6 +9360,7 @@ function renderKassa(){
       </div>
       <div style="margin-top:8px;">
         <button class="btn xs" style="font-size:10px;color:var(--text3)" onclick="editKassaInit('${wid}')">Нач. остаток</button>
+        <button class="btn xs" style="font-size:10px;color:var(--text3)" onclick="openWalletLots('${wid}')" title="Из каких приходов состоит остаток">Пачки</button>
       </div>
     </div>`;
   }).join('');
@@ -9344,7 +9391,7 @@ function renderKassa(){
     <td>${typeLabel(k.type)}</td>
     <td>${k.cat==='reversal'?'↩ Отмена':catLabel(k.cat)}${k.project?'<div style="font-size:11px;color:var(--text3);">проект: '+escapeHtml(k.project)+'</div>':''}</td>
     <td>${k.to||k.from||'—'}</td>
-    <td>${k.desc||'—'}${k.cancelled?`<div style="font-size:11px;color:var(--red);">отменена: ${escapeHtml(k.cancelReason)}</div>`:''}</td>
+    <td>${k.desc||'—'}${k.sourceId?(()=>{const s=KASSA.find(x=>x.id===k.sourceId);return s?'<div style="font-size:11px;color:var(--text3);">из пачки: '+escapeHtml(lotTitle(s))+'</div>':'';})():''}${k.cancelled?`<div style="font-size:11px;color:var(--red);">отменена: ${escapeHtml(k.cancelReason)}</div>`:''}</td>
     <td class="${(k.type==='income'||k.type==='trip_payment')?'amount-pos':'amount-neg'}"${k.cancelled?' style="text-decoration:line-through"':''}>${fmtN(k.amount)}${walletCur(k.wallet)==='USD'?' $':''}</td>
     <td>${actionCell(k)}</td>
   </tr>`).join('')||'<tr><td colspan="8" style="text-align:center;padding:30px;color:var(--text3)">Нет операций</td></tr>';
@@ -9373,7 +9420,7 @@ async function _saveExpenseImpl(){
     const { data, error } = await sbClient.from('kassa').insert({
       company_id:CURRENT_PROFILE.company_id, wallet, type:'expense', date, category,
       to_name:toName,
-      description:desc, amount, project:project||null,
+      description:desc, amount, project:project||null, source_id:((document.getElementById('exp-source')||{}).value)||null,
     }).select().single();
     if (error) { alert('Не удалось сохранить расход: '+error.message); return; }
     KASSA.push(mapKassaFromDb(data));
