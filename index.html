@@ -322,6 +322,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
     <div class="nav-item" onclick="showPage('maintenance')"><span class="ico">🔧</span><span>ТО и Ремонты</span></div>
     <div class="nav-lbl">Финансы</div>
     <div class="nav-item" onclick="showPage('kassa')"><span class="ico">🏦</span><span>Касса</span></div>
+    <div class="nav-item" onclick="showPage('shares')"><span class="ico">👥</span><span>Доли на Р/С</span></div>
     <div class="nav-item" onclick="showPage('tenants')"><span class="ico">💳</span><span>Контрагенты</span></div>
     <div class="nav-item" onclick="showPage('finance')"><span class="ico">💰</span><span>История операций</span></div>
     <div class="nav-item" onclick="showPage('reports')"><span class="ico">📊</span><span>Отчёты / Экспорт</span></div>
@@ -979,6 +980,27 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         <thead><tr><th>Дата</th><th>Контрагент</th><th>Тип</th><th>Категория</th><th>Описание</th><th>Начислено</th><th>Приход</th></tr></thead>
         <tbody id="finance-tbody"></tbody>
       </table>
+    </div>
+  </div>
+
+  <!-- ===== ДОЛИ НА Р/С (шаг 6) ===== -->
+  <div class="page" id="page-shares">
+    <div class="page-hdr">
+      <div><h2>Доли собственников на Р/С</h2><div class="ph-sub">Чьи деньги лежат на расчётном счёте. Касса и акты сверки от этого не меняются.</div></div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="openShareTransfer()">⇄ Передача между долями</button>
+        <button class="btn" onclick="openShareSettings()">⚙️ Старт и проценты</button>
+      </div>
+    </div>
+    <div id="shares-info"></div>
+    <div id="shares-tiles" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:14px;"></div>
+    <div class="section">
+      <div class="section-head"><h3>Неразобранные операции по Р/С</h3><span id="shares-unassigned-count" style="font-size:12px;color:var(--text3);"></span></div>
+      <table class="tbl"><thead><tr><th>Дата</th><th>Операция</th><th style="text-align:right">Сумма</th><th>Чьи деньги</th></tr></thead><tbody id="shares-unassigned"></tbody></table>
+    </div>
+    <div class="section" style="margin-top:14px;">
+      <div class="section-head"><h3>История долей</h3><select id="shares-owner-filter" onchange="renderShareHistory()"></select></div>
+      <table class="tbl"><thead><tr><th>Дата</th><th>Собственник</th><th>Что</th><th style="text-align:right">Сумма</th></tr></thead><tbody id="shares-history"></tbody></table>
     </div>
   </div>
 
@@ -3077,6 +3099,36 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- УПРАВЛЕНИЕ КОШЕЛЬКАМИ -->
+<div class="overlay" id="modal-share-assign">
+  <div class="modal">
+    <div class="modal-head"><h3>Чьи деньги</h3><span class="modal-close" onclick="closeModal('modal-share-assign')">×</span></div>
+    <div class="modal-body" id="share-assign-body"></div>
+    <div class="modal-foot"><button class="btn" onclick="closeModal('modal-share-assign')">Отмена</button><button class="btn primary" onclick="saveShareAssign()">Сохранить</button></div>
+  </div>
+</div>
+<div class="overlay" id="modal-share-transfer">
+  <div class="modal">
+    <div class="modal-head"><h3>⇄ Передача между долями</h3><span class="modal-close" onclick="closeModal('modal-share-transfer')">×</span></div>
+    <div class="modal-body">
+      <div style="font-size:11.5px;color:var(--text3);margin-bottom:10px;">Деньги на счёте не двигаются — меняется только, чьи они. Например: машина Исмата съездила на фирму Ишмуратова, деньги пришли и отмечены как его.</div>
+      <div class="form-grid-2">
+        <div class="form-row"><label>От кого *</label><select id="st-from"></select></div>
+        <div class="form-row"><label>Кому *</label><select id="st-to"></select></div>
+        <div class="form-row"><label>Сумма, сум *</label><input type="text" inputmode="numeric" class="fmt-money" id="st-amount"></div>
+        <div class="form-row"><label>Дата *</label><input type="date" id="st-date"></div>
+      </div>
+      <div class="form-row"><label>За что *</label><input type="text" id="st-note" placeholder="Рейс 01 605 СМА на фирму …"></div>
+    </div>
+    <div class="modal-foot"><button class="btn" onclick="closeModal('modal-share-transfer')">Отмена</button><button class="btn primary" onclick="saveShareTransfer()">Передать</button></div>
+  </div>
+</div>
+<div class="overlay" id="modal-share-settings">
+  <div class="modal">
+    <div class="modal-head"><h3>⚙️ Доли: старт и проценты</h3><span class="modal-close" onclick="closeModal('modal-share-settings')">×</span></div>
+    <div class="modal-body" id="share-settings-body"></div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-share-settings')">Закрыть</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-wallet-lots">
   <div class="modal">
     <div class="modal-head"><h3 id="wallet-lots-title">Пачки</h3><span class="modal-close" onclick="closeModal('modal-wallet-lots')">×</span></div>
@@ -6252,7 +6304,7 @@ function deleteDozCountry(id){ if(!confirm('Удалить страну?')) retu
 
 // ============ RENDER FUNCTIONS ============
 function renderPage(id){
-  const map={dashboard:renderDashboard,deadlines:renderDeadlines,settings:renderSettings,tir:renderTir,dozvol:renderDozvPage,documents:renderDocumentsPage,tenants:renderTenants,kassa:renderKassa,fleet:renderFleet,trips:renderTrips,people:renderPeople,transport:renderTransport,maintenance:renderMaintenance,finance:renderFinance,reports:renderReports,'driver-messages':renderDriverMessages,'owner-tasks':renderOwnerTasks,audit:renderAudit};
+  const map={dashboard:renderDashboard,deadlines:renderDeadlines,settings:renderSettings,tir:renderTir,dozvol:renderDozvPage,documents:renderDocumentsPage,tenants:renderTenants,kassa:renderKassa,fleet:renderFleet,trips:renderTrips,people:renderPeople,transport:renderTransport,maintenance:renderMaintenance,finance:renderFinance,reports:renderReports,'driver-messages':renderDriverMessages,'owner-tasks':renderOwnerTasks,audit:renderAudit,shares:renderShares};
   if(map[id]) map[id]();
 }
 
@@ -9267,6 +9319,173 @@ async function _saveExchangeImpl(){
   closeModal('modal-kassa-exchange'); toast('Обмен записан'); renderKassa();
 }
 const saveExchange = guardDoubleSubmit('saveExchange', (...a)=>_saveExchangeImpl(...a));
+
+// ================= ДОЛИ СОБСТВЕННИКОВ НА Р/С (шаг 6а, 0090) =================
+// Отдельный слой поверх кассы: касса и акты сверки не меняются. Доля = сумма движений
+// собственника (стартовая доля + разметка операций Р/С + передачи + автоматика).
+// Сверка: остаток Р/С = доли всех + неразобранное (если стартовые доли = Р/С на дату старта).
+function shareWallets(){ return (SHARES.wallets&&SHARES.wallets.length)?SHARES.wallets:['bank']; }
+function shareStart(){ return SHARES.start||'2027-01-01'; }
+function kSigned(k){ return (k.type==='income'||k.type==='trip_payment')?k.amount:-k.amount; }
+function ownerName(id){ return (OWNERS.find(o=>o.id===id)||{}).name||'?'; }
+function ownerShare(id){ return SHARE_ALLOC.filter(a=>a.ownerId===id).reduce((s,a)=>s+a.amount,0); }
+function allocSum(kid){ return SHARE_ALLOC.filter(a=>a.kassaId===kid&&a.kind==='kassa').reduce((s,a)=>s+a.amount,0); }
+function shareOps(){ // операции Р/С с даты старта, которые размечаются (сторно размечается само)
+  const ws=shareWallets(), st=shareStart();
+  return KASSA.filter(k=>ws.includes(k.wallet)&&k.date>=st&&!k.cancelled&&k.cat!=='reversal');
+}
+function unassignedOps(){ return shareOps().filter(k=>Math.abs(kSigned(k)-allocSum(k.id))>0.5); }
+function rsBalanceBefore(date){
+  return shareWallets().reduce((s,w)=>s+(KASSA_INIT[w]||0)+KASSA.filter(k=>k.wallet===w&&k.date<date).reduce((t,k)=>t+((k.type==='income'||k.type==='trip_payment')?k.amount:(k.type==='expense'||k.type==='payout')?-k.amount:0),0),0);
+}
+function currentPcts(date){
+  const list=(SHARES.pcts||[]).filter(x=>x.from<=(date||todayStr)).sort((a,b)=>a.from<b.from?-1:1);
+  return list.length?list[list.length-1]:null;
+}
+function renderShares(){
+  const info=document.getElementById('shares-info'); if(!info) return;
+  if(!OWNERS.length){ info.innerHTML='<div class="info-box">Собственники не настроены.</div>'; return; }
+  const st=shareStart(), locked=!!SHARES.locked;
+  const openSum=SHARE_ALLOC.filter(a=>a.kind==='opening').reduce((s,a)=>s+a.amount,0);
+  const rsStart=rsBalanceBefore(st);
+  const rsNow=shareWallets().reduce((s,w)=>s+kassaBalance(w),0);
+  const un=unassignedOps(), unRest=un.reduce((s,k)=>s+(kSigned(k)-allocSum(k.id)),0);
+  const owners=OWNERS.reduce((s,o)=>s+ownerShare(o.id),0);
+  const diff=rsNow-(owners+unRest);
+  const pc=currentPcts();
+  let warn='';
+  if(todayStr<st) warn+=`<div class="info-box" style="margin-bottom:8px;">📅 Доли начнут считаться с <b>${fmt(st)}</b>. Операции до этой даты не размечаются. До старта нужно ввести стартовые доли (⚙️ Старт и проценты).</div>`;
+  if(!openSum) warn+=`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Стартовые доли ещё не введены. Р/С на начало ${fmt(st)} по системе: <b>${fmtN(rsStart)}</b> сум.</span></div>`;
+  else if(Math.round(openSum)!==Math.round(rsStart)) warn+=`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Стартовые доли (${fmtN(openSum)}) не равны остатку Р/С на начало ${fmt(st)} по системе (${fmtN(rsStart)}). Разница ${fmtN(rsStart-openSum)}.</span></div>`;
+  info.innerHTML=warn+`<div style="font-size:12px;color:var(--text3);margin-bottom:8px;">Старт: ${fmt(st)} · стартовые доли ${locked?'<span class="tag green">зафиксированы</span>':'<span class="tag amber">черновик</span>'} · общие расходы: ${pc?OWNERS.map(o=>`${o.name} ${pc.p[o.id]??0}%`).join(' / ')+' (с '+fmt(pc.from)+')':'проценты не заданы'}</div>`;
+  const tile=(label,val,sub,color)=>`<div class="stat-card ${color||''}"><div class="sl">${label}</div><div class="sv" style="font-size:20px;">${fmtN(val)}</div><div class="ss">${sub||''}</div></div>`;
+  document.getElementById('shares-tiles').innerHTML=
+    OWNERS.map(o=>tile(o.name+(o.isMain?' ⭐':''), ownerShare(o.id), 'сум на Р/С', ownerShare(o.id)<0?'red':'green')).join('')+
+    tile('Неразобрано', unRest, un.length+' операц.', un.length?'amber':'')+
+    tile('Р/С в системе', rsNow, Math.abs(diff)<1?'✅ сходится с долями':'⚠️ разница '+fmtN(diff), Math.abs(diff)<1?'blue':'red');
+  document.getElementById('shares-unassigned-count').textContent=un.length?`${un.length} шт.`:'всё разобрано ✅';
+  const quick=k=>OWNERS.map(o=>`<button class="btn xs" onclick="quickShareAssign('${k.id}','${o.id}')" title="Всё — ${escapeHtml(o.name)}">${escapeHtml(o.name)}</button>`).join(' ')+
+    ` <button class="btn xs" onclick="openShareAssign('${k.id}')">Разделить…</button>`;
+  document.getElementById('shares-unassigned').innerHTML=un.slice().sort((a,b)=>a.date<b.date?1:-1).map(k=>{
+    const part=allocSum(k.id);
+    return `<tr><td>${fmt(k.date)}</td><td>${escapeHtml(k.to||k.from||'')}${k.desc?'<div style="font-size:11px;color:var(--text3);">'+escapeHtml(k.desc)+'</div>':''}</td>
+      <td style="text-align:right;font-family:var(--mono);color:${kSigned(k)<0?'var(--red)':'var(--green)'}">${kSigned(k)<0?'−':'+'}${fmtN(k.amount)}${part?`<div style="font-size:10px;color:var(--text3);">размечено ${fmtN(Math.abs(part))}</div>`:''}</td>
+      <td style="white-space:nowrap;">${quick(k)}</td></tr>`;
+  }).join('')||'<tr><td colspan="4" style="text-align:center;padding:18px;color:var(--text3);">Неразобранных операций нет</td></tr>';
+  const f=document.getElementById('shares-owner-filter');
+  if(f&&!f.options.length) f.innerHTML='<option value="">Все собственники</option>'+OWNERS.map(o=>`<option value="${o.id}">${escapeHtml(o.name)}</option>`).join('');
+  renderShareHistory();
+}
+const SHARE_KIND={opening:'Стартовая доля',kassa:'Операция Р/С',transfer:'Передача',dozv:'Дозвол',tir:'ТИР',shared_exp:'Общий расход',correction:'Корректировка'};
+function renderShareHistory(){
+  const tb=document.getElementById('shares-history'); if(!tb) return;
+  const oid=(document.getElementById('shares-owner-filter')||{}).value||'';
+  const rows=SHARE_ALLOC.filter(a=>!oid||a.ownerId===oid).sort((a,b)=>a.date<b.date?1:-1).slice(0,300);
+  tb.innerHTML=rows.map(a=>{
+    const k=a.kassaId?KASSA.find(x=>x.id===a.kassaId):null;
+    const what=SHARE_KIND[a.kind]+(k?': '+escapeHtml(k.to||k.from||k.desc||''):'')+(a.note?'<div style="font-size:11px;color:var(--text3);">'+escapeHtml(a.note)+'</div>':'');
+    return `<tr><td>${fmt(a.date)}</td><td>${escapeHtml(ownerName(a.ownerId))}</td><td>${what}</td><td style="text-align:right;font-family:var(--mono);color:${a.amount<0?'var(--red)':'var(--green)'}">${a.amount<0?'−':'+'}${fmtN(Math.abs(a.amount))}</td></tr>`;
+  }).join('')||'<tr><td colspan="4" style="text-align:center;padding:18px;color:var(--text3);">Пока пусто</td></tr>';
+}
+function applyAllocResult(kid, rows){
+  SHARE_ALLOC=SHARE_ALLOC.filter(a=>!(a.kassaId===kid&&a.kind==='kassa')).concat((rows||[]).map(mapShareAlloc));
+}
+async function quickShareAssign(kid, ownerId){
+  const k=KASSA.find(x=>x.id===kid); if(!k) return;
+  const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:kid, p_parts:[{owner_id:ownerId, amount:kSigned(k)}] });
+  if(error){ alert('Не удалось: '+error.message); return; }
+  applyAllocResult(kid, data); renderShares(); toast('Отмечено: '+ownerName(ownerId));
+}
+let _shareKid=null;
+function openShareAssign(kid){
+  const k=KASSA.find(x=>x.id===kid); if(!k) return; _shareKid=kid;
+  const cur=SHARE_ALLOC.filter(a=>a.kassaId===kid&&a.kind==='kassa');
+  document.getElementById('share-assign-body').innerHTML=`
+    <div class="info-box" style="margin-bottom:10px;">${fmt(k.date)} · ${escapeHtml(k.to||k.from||'')} ${k.desc?'· '+escapeHtml(k.desc):''}<br><b>${kSigned(k)<0?'Расход':'Приход'} ${fmtN(k.amount)} сум</b> — разделите между собственниками (сумма частей = сумме операции).</div>
+    ${OWNERS.map(o=>{const v=cur.filter(a=>a.ownerId===o.id).reduce((s,a)=>s+Math.abs(a.amount),0);
+      return `<div class="form-row" style="display:flex;align-items:center;gap:8px;"><label style="width:110px;margin:0;">${escapeHtml(o.name)}</label><input type="text" inputmode="numeric" class="fmt-money sa-part" data-owner="${o.id}" value="${v?formatNumberSpaces(String(Math.round(v))):''}" oninput="shareAssignRest()" style="flex:1;"></div>`;}).join('')}
+    <div id="sa-rest" style="font-size:12px;margin-top:6px;"></div>`;
+  shareAssignRest();
+  document.getElementById('modal-share-assign').classList.add('open');
+}
+function shareAssignRest(){
+  const k=KASSA.find(x=>x.id===_shareKid); if(!k) return;
+  const sum=[...document.querySelectorAll('.sa-part')].reduce((s,el)=>s+(parseFloat(unformatNumber(el.value))||0),0);
+  const rest=k.amount-sum, el=document.getElementById('sa-rest');
+  if(el) el.innerHTML=Math.abs(rest)<0.5?'✅ Распределено полностью':`Осталось распределить: <b>${fmtN(rest)}</b>`;
+}
+async function saveShareAssign(){
+  const k=KASSA.find(x=>x.id===_shareKid); if(!k) return;
+  const sign=kSigned(k)<0?-1:1;
+  const parts=[...document.querySelectorAll('.sa-part')].map(el=>({owner_id:el.dataset.owner, amount:sign*(parseFloat(unformatNumber(el.value))||0)})).filter(p=>p.amount);
+  const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:k.id, p_parts:parts });
+  if(error){ alert('Не удалось: '+error.message); return; }
+  applyAllocResult(k.id, data); closeModal('modal-share-assign'); renderShares(); toast('Сохранено');
+}
+function openShareTransfer(){
+  const opts=OWNERS.map(o=>`<option value="${o.id}">${escapeHtml(o.name)}</option>`).join('');
+  document.getElementById('st-from').innerHTML=opts; document.getElementById('st-to').innerHTML=opts;
+  if(OWNERS[1]) document.getElementById('st-from').value=OWNERS[1].id;
+  if(OWNERS[0]) document.getElementById('st-to').value=OWNERS[0].id;
+  document.getElementById('st-amount').value=''; document.getElementById('st-note').value=''; document.getElementById('st-date').value=todayStr;
+  document.getElementById('modal-share-transfer').classList.add('open');
+}
+async function saveShareTransfer(){
+  const from=document.getElementById('st-from').value, to=document.getElementById('st-to').value;
+  const amount=numVal('st-amount'), date=document.getElementById('st-date').value||todayStr, note=document.getElementById('st-note').value.trim();
+  const { data, error } = await sbClient.rpc('mm_share_transfer', { p_from:from, p_to:to, p_amount:amount, p_date:date, p_note:note, p_kind:'transfer' });
+  if(error){ alert('Не удалось: '+error.message); return; }
+  (data||[]).forEach(r=>SHARE_ALLOC.push(mapShareAlloc(r)));
+  closeModal('modal-share-transfer'); renderShares(); toast(`Передано ${fmtN(amount)}: ${ownerName(from)} → ${ownerName(to)}`);
+}
+function openShareSettings(){
+  const st=shareStart(), locked=!!SHARES.locked, pc=currentPcts();
+  const open=id=>SHARE_ALLOC.filter(a=>a.kind==='opening'&&a.ownerId===id).reduce((s,a)=>s+a.amount,0);
+  document.getElementById('share-settings-body').innerHTML=`
+    <div style="font-size:12px;font-weight:600;margin-bottom:6px;">1. Стартовые доли</div>
+    <div class="form-row"><label>Дата старта</label><input type="date" id="ss-start" value="${st}" ${locked?'disabled':''}></div>
+    <div style="font-size:11.5px;color:var(--text3);margin-bottom:6px;">Р/С на начало дня ${fmt(st)} по системе: <b>${fmtN(rsBalanceBefore(st))}</b> сум — сумма стартовых долей должна быть равна ему.</div>
+    ${OWNERS.map(o=>`<div class="form-row" style="display:flex;align-items:center;gap:8px;"><label style="width:110px;margin:0;">${escapeHtml(o.name)}</label><input type="text" inputmode="numeric" class="fmt-money ss-open" data-owner="${o.id}" value="${open(o.id)?formatNumberSpaces(String(Math.round(open(o.id)))):''}" ${locked?'disabled':''} style="flex:1;"></div>`).join('')}
+    ${locked?'<div class="info-box">Стартовые доли зафиксированы. Исправления — через «Передачу между долями» (корректировка с причиной).</div>'
+      :'<div style="display:flex;gap:8px;margin-top:6px;"><button class="btn green-btn" onclick="saveShareOpening()">💾 Сохранить стартовые доли</button><button class="btn" onclick="lockShareOpening()">🔒 Зафиксировать</button></div>'}
+    <div style="font-size:12px;font-weight:600;margin:16px 0 6px;border-top:1px solid var(--border);padding-top:12px;">2. Проценты для общих расходов</div>
+    <div style="font-size:11.5px;color:var(--text3);margin-bottom:6px;">Новые проценты действуют с указанной даты; прошлые месяцы не пересчитываются. Сумма — 100%.</div>
+    ${OWNERS.map(o=>`<div class="form-row" style="display:flex;align-items:center;gap:8px;"><label style="width:110px;margin:0;">${escapeHtml(o.name)}</label><input type="text" inputmode="decimal" class="ss-pct" data-owner="${o.id}" value="${pc?(pc.p[o.id]??''):''}" style="width:90px;"> %</div>`).join('')}
+    <div style="display:flex;gap:8px;align-items:flex-end;"><div class="form-row"><label>Действуют с</label><input type="date" id="ss-pct-from" value="${todayStr}"></div><button class="btn green-btn" style="margin-bottom:8px;" onclick="saveSharePcts()">💾 Сохранить проценты</button></div>
+    ${(SHARES.pcts||[]).length?`<div style="font-size:11px;color:var(--text3);">История: ${(SHARES.pcts||[]).map(x=>'с '+fmt(x.from)+': '+OWNERS.map(o=>(x.p[o.id]??0)+'%').join('/')).join(' · ')}</div>`:''}`;
+  document.getElementById('modal-share-settings').classList.add('open');
+}
+async function saveShareOpening(){
+  if(SHARES.locked){ alert('Стартовые доли зафиксированы'); return; }
+  const start=document.getElementById('ss-start').value; if(!start){ alert('Укажите дату старта'); return; }
+  const rows=[...document.querySelectorAll('.ss-open')].map(el=>({owner_id:el.dataset.owner, amount:parseFloat(unformatNumber(el.value))||0})).filter(x=>x.amount);
+  const sum=rows.reduce((s,x)=>s+x.amount,0), rs=rsBalanceBefore(start);
+  if(Math.round(sum)!==Math.round(rs)&&!confirm(`Сумма долей ${fmtN(sum)} не равна остатку Р/С на начало ${fmt(start)} по системе (${fmtN(rs)}), разница ${fmtN(rs-sum)}.\nСохранить всё равно? (сверка будет показывать расхождение)`)) return;
+  const del=await sbClient.from('mm_share_alloc').delete().eq('kind','opening');
+  if(del.error){ alert('Не удалось: '+del.error.message); return; }
+  let ins={data:[]};
+  if(rows.length){
+    ins=await sbClient.from('mm_share_alloc').insert(rows.map(x=>({company_id:CURRENT_PROFILE.company_id, date:start, owner_id:x.owner_id, amount:x.amount, kind:'opening', note:'стартовая доля'}))).select();
+    if(ins.error){ alert('Не удалось сохранить: '+ins.error.message); return; }
+  }
+  SHARE_ALLOC=SHARE_ALLOC.filter(a=>a.kind!=='opening').concat((ins.data||[]).map(mapShareAlloc));
+  SHARES.start=start; await saveCompanySettings();
+  openShareSettings(); renderShares(); toast('Стартовые доли сохранены');
+}
+async function lockShareOpening(){
+  const sum=SHARE_ALLOC.filter(a=>a.kind==='opening').reduce((s,a)=>s+a.amount,0);
+  if(!sum){ alert('Сначала сохраните стартовые доли'); return; }
+  if(!confirm('Зафиксировать стартовые доли? После этого их нельзя будет менять — только корректировки через «Передачу между долями».')) return;
+  SHARES.locked=true; await saveCompanySettings(); openShareSettings(); renderShares(); toast('Стартовые доли зафиксированы');
+}
+async function saveSharePcts(){
+  const p={}; let sum=0;
+  for(const el of document.querySelectorAll('.ss-pct')){ const v=parseFloat(String(el.value).replace(',','.')); if(isNaN(v)||v<0){ alert('Проценты — числа от 0 до 100'); return; } p[el.dataset.owner]=v; sum+=v; }
+  if(Math.abs(sum-100)>0.001){ alert(`Сумма процентов должна быть 100%, сейчас ${sum}%`); return; }
+  const from=document.getElementById('ss-pct-from').value||todayStr;
+  SHARES.pcts=(SHARES.pcts||[]).filter(x=>x.from!==from).concat([{from, p}]).sort((a,b)=>a.from<b.from?-1:1);
+  await saveCompanySettings(); openShareSettings(); renderShares(); toast('Проценты сохранены');
+}
 
 // ---- «Пачки» (шаг 5г, 0089): из какого прихода был расход ----
 // Пачка — приход в кошелёк (не отменённый, не сторно). Остаток = сумма − её неотменённые
