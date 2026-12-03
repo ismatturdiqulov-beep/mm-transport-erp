@@ -3495,12 +3495,31 @@ function mapTripFromDb(t, legs, expenses, payments, surcharges) {
   };
 }
 
+// Постраничное чтение таблицы целиком. Стабильный порядок обязателен, иначе страницы
+// могут пересечься или пропустить строки.
+// По умолчанию — в порядке добавления (created_at), как сайт и получал раньше.
+const FETCH_ORDER = { company_settings:['company_id'], kassa_wallets:['company_id','sort_order','id'], person_docs:['id'],
+  telegram_links:['id'], trip_legs:['trip_id','leg_num','id'], trip_payments:['date','id'] };
+async function fetchAllRows(t){
+  const PAGE=1000; let all=[];
+  for(let from=0; ; from+=PAGE){
+    let q=sbClient.from(t).select('*');
+    for(const c of (FETCH_ORDER[t]||['created_at','id'])) q=q.order(c);
+    const res=await q.range(from, from+PAGE-1);
+    if(res.error) return { data: all.length?all:null, error: res.error };
+    all=all.concat(res.data||[]);
+    if(!res.data || res.data.length<PAGE) return { data: all, error: null };
+  }
+}
 async function loadAllData() {
   const tables = ['companies','company_settings','kontragenty','people','person_docs','transport','fleet','trips','trip_legs',
     'trip_expenses','trip_payments','trip_surcharges','tirs','dozv','doz_planned','finance','kassa',
     'kassa_wallets','maintenance','waybills','poa','labor','telegram_links','driver_messages',
-    'owner_task_lists','owner_tasks'];
-  const results = await Promise.all(tables.map(t => sbClient.from(t).select('*')));
+    'owner_task_lists','owner_tasks','mm_owners','mm_share_alloc'];
+  // Сервер отдаёт не больше 1000 строк за запрос — читаем частями, пока не заберём всё
+  // (найдено 2026-12-03: начислений уже 554, +~100/мес — через несколько месяцев сайт
+  // молча показывал бы неполные данные и неверные балансы).
+  const results = await Promise.all(tables.map(t => fetchAllRows(t)));
   const byTable = {};
   tables.forEach((t, i) => {
     if (results[i].error) console.error('Ошибка загрузки таблицы', t, results[i].error);
@@ -3531,6 +3550,7 @@ async function loadAllData() {
     if (cs.doz_registries) DOZ_REGISTRIES = cs.doz_registries;
     if (cs.owner_notify_settings) OWNER_NOTIFY_SETTINGS = {...OWNER_NOTIFY_SETTINGS, ...cs.owner_notify_settings};
     if (Array.isArray(cs.expense_cats)) EXPENSE_CATS = cs.expense_cats;
+    if (cs.shares && Object.keys(cs.shares).length) SHARES = cs.shares;
     if (cs.dozv_historical != null) DOZV_HISTORICAL = cs.dozv_historical;
   }
   KONTRAGENTY = byTable.kontragenty.map(mapKontragentFromDb);
@@ -3542,6 +3562,9 @@ async function loadAllData() {
   DOZ_PLANNED = byTable.doz_planned.map(mapDozPlannedFromDb);
   FINANCE = byTable.finance.map(mapFinanceFromDb);
   KASSA = byTable.kassa.map(mapKassaFromDb);
+  OWNERS = (byTable.mm_owners||[]).filter(o=>o.active!==false).sort((a,b)=>(a.sort_order||0)-(b.sort_order||0))
+    .map(o=>({id:o.id, name:o.name, kontragentId:o.kontragent_id||'', isMain:!!o.is_main}));
+  SHARE_ALLOC = (byTable.mm_share_alloc||[]).map(mapShareAlloc);
   if (byTable.kassa_wallets.length) {
     KASSA_WALLETS = byTable.kassa_wallets.map(mapWalletFromDb);
     KASSA_INIT = {};
@@ -4342,6 +4365,11 @@ let FX_RATES = ld('mm_fx_rates', {USD:12700,EUR:13800,RUB:140,TRY:370,KZT:28});
 let OWNER_NOTIFY_SETTINGS = {tirDozv:true, kontragentCharges:true, kassa:true, deadlines:true};
 // Свои категории расходов Исмата (шаг 5б, 0088): [{id,name,icon,shared,project,hidden}]
 let EXPENSE_CATS = [];
+// Доли собственников на Р/С (шаг 6, 0090)
+let SHARES = {};      // {start, locked, wallets:['bank'], pcts:[{from, p:{owner_id:%}}]}
+let OWNERS = [];      // [{id, name, kontragentId, isMain}]
+let SHARE_ALLOC = []; // движения долей
+function mapShareAlloc(r){ return {id:r.id, date:r.date, ownerId:r.owner_id, amount:Number(r.amount)||0, kind:r.kind, kassaId:r.kassa_id||'', financeId:r.finance_id||'', pairId:r.pair_id||'', note:r.note||''}; }
 let TRIP_COUNTER = ld('mm_trip_counter', {prefix:'MM', counters:{}}); // counters: {2026: 5, 2025: 12}
 let MAINTENANCE = ld('mm_maintenance', []);
 let WAYBILL_SETTINGS = ld('mm_waybill_settings', {prefixHyt:'МНП-', prefixShyt:'', mechanicName:'', medicName:'', mechanics:[], medics:[]});
@@ -4421,7 +4449,7 @@ async function saveCompanySettings(){
     tir_types: TIR_TYPES, doz_prices: DOZ_PRICES, doz_countries: DOZ_COUNTRIES,
     fx_rates: FX_RATES, trip_counter: TRIP_COUNTER, waybill_settings: WAYBILL_SETTINGS,
     buy_prices: BUY_PRICES, asmaf_registries: ASMAF_REGISTRIES, doz_registries: DOZ_REGISTRIES,
-    owner_notify_settings: OWNER_NOTIFY_SETTINGS, dozv_historical: DOZV_HISTORICAL, expense_cats: EXPENSE_CATS,
+    owner_notify_settings: OWNER_NOTIFY_SETTINGS, dozv_historical: DOZV_HISTORICAL, expense_cats: EXPENSE_CATS, shares: SHARES,
     updated_at: new Date().toISOString(),
   };
   const { error } = await sbClient.from('company_settings').upsert(record);
