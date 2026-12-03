@@ -2309,8 +2309,8 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         </div>
         <div class="form-row"><label>Дата *</label><input type="date" id="exp-date"></div>
       </div>
-      <div class="form-row"><label>Категория расхода *</label>
-        <select id="exp-cat">
+      <div class="form-row"><label>Категория расхода * <a href="javascript:void(0)" onclick="openExpenseCats()" style="font-weight:400;font-size:11px;">⚙️ мои категории</a></label>
+        <select id="exp-cat" onchange="onExpCatChange()">
           <option value="fuel">⛽ Топливо</option>
           <option value="repair">🔧 Ремонт / запчасти</option>
           <option value="salary">👤 Зарплата</option>
@@ -2322,6 +2322,9 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
           <option value="transfer">🔄 Перевод между кошельками</option>
           <option value="other">📦 Прочее</option>
         </select>
+      </div>
+      <div class="form-row" id="exp-project-row" style="display:none;"><label>Проект *</label>
+        <input type="text" id="exp-project" list="exp-project-list" placeholder="Название проекта"><datalist id="exp-project-list"></datalist>
       </div>
       <div class="form-grid-2">
         <div class="form-row"><label>Сумма (сум) *</label><input type="text" inputmode="numeric" class="fmt-money" id="exp-amount" placeholder="500000"></div>
@@ -3051,6 +3054,26 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- УПРАВЛЕНИЕ КОШЕЛЬКАМИ -->
+<div class="overlay" id="modal-expense-cats">
+  <div class="modal">
+    <div class="modal-head"><h3>🏷 Мои категории расходов</h3><span class="modal-close" onclick="closeModal('modal-expense-cats')">×</span></div>
+    <div class="modal-body">
+      <div style="font-size:11.5px;color:var(--text3);margin-bottom:10px;">«Общий» — расход компании, с 2027 года делится между собственниками по долям из настроек. «Проект» — у расхода указывается проект (например, инвестиции). Скрытые категории не предлагаются в новых расходах, старые записи остаются.</div>
+      <div id="expense-cats-list" style="margin-bottom:14px;"></div>
+      <div style="border-top:1px solid var(--border);padding-top:12px;">
+        <div style="font-size:12px;font-weight:600;margin-bottom:8px;">+ Добавить категорию</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input type="text" id="new-expcat-icon" placeholder="🙂" maxlength="4" style="width:50px;text-align:center;">
+          <input type="text" id="new-expcat-name" placeholder="Название категории" style="flex:1;min-width:180px;">
+          <label style="font-size:12px;"><input type="checkbox" id="new-expcat-shared"> общий</label>
+          <label style="font-size:12px;"><input type="checkbox" id="new-expcat-project"> проект</label>
+          <button class="btn primary" onclick="addExpenseCat()">+ Добавить</button>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-expense-cats')">Закрыть</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-wallet-settings">
   <div class="modal">
     <div class="modal-head"><h3>⚙️ Кошельки</h3><span class="modal-close" onclick="closeModal('modal-wallet-settings')">×</span></div>
@@ -3321,7 +3344,7 @@ function mapKassaFromDb(r) {
     id: r.id, wallet: r.wallet, type: r.type, date: r.date||'', cat: r.category||'',
     from: r.from_name||'', to: r.to_name||'', desc: r.description||'', amount: Number(r.amount)||0,
     tripId: r.trip_id||'', tripExpId: r.trip_exp_id||'', maintenanceId: r.maintenance_id||'',
-    financeId: r.finance_id||'', createdAt: r.created_at||'',
+    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'',
     cancelled: !!r.cancelled, cancelReason: r.cancel_reason||'', cancelledAt: r.cancelled_at||'',
     reversesId: r.reverses_id||'', pairId: r.pair_id||'',
   };
@@ -3477,6 +3500,7 @@ async function loadAllData() {
     if (cs.asmaf_registries) ASMAF_REGISTRIES = cs.asmaf_registries;
     if (cs.doz_registries) DOZ_REGISTRIES = cs.doz_registries;
     if (cs.owner_notify_settings) OWNER_NOTIFY_SETTINGS = {...OWNER_NOTIFY_SETTINGS, ...cs.owner_notify_settings};
+    if (Array.isArray(cs.expense_cats)) EXPENSE_CATS = cs.expense_cats;
     if (cs.dozv_historical != null) DOZV_HISTORICAL = cs.dozv_historical;
   }
   KONTRAGENTY = byTable.kontragenty.map(mapKontragentFromDb);
@@ -4286,6 +4310,8 @@ let FX_RATES = ld('mm_fx_rates', {USD:12700,EUR:13800,RUB:140,TRY:370,KZT:28});
 // пока ничего не гасят (события ещё не подключены), заведены заранее, чтобы не
 // трогать этот блок настроек ещё раз, когда те уведомления появятся.
 let OWNER_NOTIFY_SETTINGS = {tirDozv:true, kontragentCharges:true, kassa:true, deadlines:true};
+// Свои категории расходов Исмата (шаг 5б, 0088): [{id,name,icon,shared,project,hidden}]
+let EXPENSE_CATS = [];
 let TRIP_COUNTER = ld('mm_trip_counter', {prefix:'MM', counters:{}}); // counters: {2026: 5, 2025: 12}
 let MAINTENANCE = ld('mm_maintenance', []);
 let WAYBILL_SETTINGS = ld('mm_waybill_settings', {prefixHyt:'МНП-', prefixShyt:'', mechanicName:'', medicName:'', mechanics:[], medics:[]});
@@ -4365,7 +4391,7 @@ async function saveCompanySettings(){
     tir_types: TIR_TYPES, doz_prices: DOZ_PRICES, doz_countries: DOZ_COUNTRIES,
     fx_rates: FX_RATES, trip_counter: TRIP_COUNTER, waybill_settings: WAYBILL_SETTINGS,
     buy_prices: BUY_PRICES, asmaf_registries: ASMAF_REGISTRIES, doz_registries: DOZ_REGISTRIES,
-    owner_notify_settings: OWNER_NOTIFY_SETTINGS, dozv_historical: DOZV_HISTORICAL,
+    owner_notify_settings: OWNER_NOTIFY_SETTINGS, dozv_historical: DOZV_HISTORICAL, expense_cats: EXPENSE_CATS,
     updated_at: new Date().toISOString(),
   };
   const { error } = await sbClient.from('company_settings').upsert(record);
@@ -4521,6 +4547,7 @@ function resetModalTextFields(modalId){
 function populateModal(id) {
   const modalsToReset=['modal-add-kontragent','modal-add-transport','modal-add-fleet','modal-new-dozv','modal-new-tir','modal-add-expense'];
   if(modalsToReset.includes(id)) resetModalTextFields(id);
+  if(id==='modal-add-expense') fillExpenseCats();
 
   // Default dates
   ['nt-rec','nt-exp','tt-date','td-date','rt-office-date','ra-date','ro-date','rc-date','rm-date','ch-date','pay-date','vac-start','vac-end','wb-date','lb-date','poa-date','poa-exp','poa-hired','nd-rec','nd-exp','exp-date','kop-date','ak-date','kt-date']
@@ -9126,6 +9153,59 @@ const commitImport = guardDoubleSubmit('commitImport', (...a)=>_commitImportImpl
 
 // ========= KASSA =========
 const WALLET_NAMES={cash:'💵 Наличные',card:'💳 Картага',bank:'🏦 Р/С'};
+// ---- Свои категории расходов (шаг 5б) ----
+// Встроенные (EXP_CATS) остаются; свои — из настроек компании, показываются первыми.
+function catLabel(id){
+  const c=(EXPENSE_CATS||[]).find(x=>x.id===id);
+  if(c) return (c.icon?c.icon+' ':'')+c.name;
+  return EXP_CATS[id]||id||'—';
+}
+function fillExpenseCats(){
+  const sel=document.getElementById('exp-cat'); if(!sel) return;
+  const cur=sel.value;
+  const mine=(EXPENSE_CATS||[]).filter(c=>!c.hidden);
+  const builtIn=Object.entries(EXP_CATS).filter(([id])=>id!=='transfer');
+  sel.innerHTML=(mine.length?`<optgroup label="Мои категории">${mine.map(c=>`<option value="${c.id}">${c.icon?c.icon+' ':''}${escapeHtml(c.name)}${c.shared?' (общий)':''}</option>`).join('')}</optgroup>`:'')+
+    `<optgroup label="Общие">${builtIn.map(([id,l])=>`<option value="${id}">${l}</option>`).join('')}</optgroup>`;
+  if(cur&&[...sel.options].some(o=>o.value===cur)) sel.value=cur;
+  const dl=document.getElementById('exp-project-list');
+  if(dl) dl.innerHTML=[...new Set(KASSA.map(k=>k.project).filter(Boolean))].sort().map(p=>`<option value="${escapeHtml(p)}">`).join('');
+  onExpCatChange();
+}
+function onExpCatChange(){
+  const c=(EXPENSE_CATS||[]).find(x=>x.id===(document.getElementById('exp-cat')||{}).value);
+  const row=document.getElementById('exp-project-row'); if(row) row.style.display=c&&c.project?'block':'none';
+}
+function openExpenseCats(){
+  renderExpenseCatsList();
+  document.getElementById('modal-expense-cats').classList.add('open');
+}
+function renderExpenseCatsList(){
+  const cont=document.getElementById('expense-cats-list'); if(!cont) return;
+  cont.innerHTML=(EXPENSE_CATS||[]).map((c,i)=>`
+    <div style="display:flex;align-items:center;gap:8px;padding:8px;background:var(--surface2);border-radius:var(--radius);margin-bottom:6px;${c.hidden?'opacity:.5;':''}">
+      <input type="text" value="${escapeHtml(c.icon||'')}" maxlength="4" style="width:44px;text-align:center;padding:5px;border:1px solid var(--border2);border-radius:var(--radius);" onchange="updateExpenseCat(${i},'icon',this.value)">
+      <input type="text" value="${escapeHtml(c.name)}" style="flex:1;padding:5px 8px;border:1px solid var(--border2);border-radius:var(--radius);font-size:13px;" onchange="updateExpenseCat(${i},'name',this.value)">
+      <label style="font-size:11px;white-space:nowrap;" title="Общий расход: с 2027 года будет делиться между собственниками по % из настроек"><input type="checkbox" ${c.shared?'checked':''} onchange="updateExpenseCat(${i},'shared',this.checked)"> общий</label>
+      <label style="font-size:11px;white-space:nowrap;" title="У расхода указывается проект"><input type="checkbox" ${c.project?'checked':''} onchange="updateExpenseCat(${i},'project',this.checked)"> проект</label>
+      <button class="btn xs" onclick="updateExpenseCat(${i},'hidden',${!c.hidden})">${c.hidden?'Показать':'Скрыть'}</button>
+    </div>`).join('')||'<div style="color:var(--text3);font-size:12px;">Своих категорий пока нет</div>';
+}
+async function updateExpenseCat(i, field, value){
+  const c=EXPENSE_CATS[i]; if(!c) return;
+  if(field==='name'){ value=String(value).trim(); if(!value){ alert('Название не может быть пустым'); renderExpenseCatsList(); return; } }
+  c[field]=value;
+  await saveCompanySettings(); renderExpenseCatsList(); fillExpenseCats(); toast('Сохранено');
+}
+async function addExpenseCat(){
+  const nameEl=document.getElementById('new-expcat-name'), iconEl=document.getElementById('new-expcat-icon');
+  const name=(nameEl.value||'').trim(); if(!name){ alert('Введите название категории'); return; }
+  if((EXPENSE_CATS||[]).some(c=>c.name.toLowerCase()===name.toLowerCase())){ alert('Такая категория уже есть'); return; }
+  EXPENSE_CATS.push({ id:'c'+Date.now(), name, icon:(iconEl.value||'').trim(),
+    shared:document.getElementById('new-expcat-shared').checked, project:document.getElementById('new-expcat-project').checked });
+  nameEl.value=''; iconEl.value=''; document.getElementById('new-expcat-shared').checked=false; document.getElementById('new-expcat-project').checked=false;
+  await saveCompanySettings(); renderExpenseCatsList(); fillExpenseCats(); toast('Категория добавлена: '+name);
+}
 const EXP_CATS={fuel:'⛽ Топливо',repair:'🔧 Ремонт',salary:'👤 Зарплата',tir_buy:'📋 Покупка ТИР',dozv_buy:'📄 Покупка ДОЗВОЛА',tax:'🏛 Налоги',office:'🏢 Офис',comm:'📱 Связь',transfer:'🔄 Перевод',other:'📦 Прочее'};
 
 function kassaBalance(wallet){
@@ -9185,7 +9265,7 @@ function renderKassa(){
     <td>${fmt(k.date)}</td>
     <td>${walletName(k.wallet)}</td>
     <td>${typeLabel(k.type)}</td>
-    <td>${k.cat==='reversal'?'↩ Отмена':(EXP_CATS[k.cat]||k.cat||'—')}</td>
+    <td>${k.cat==='reversal'?'↩ Отмена':catLabel(k.cat)}${k.project?'<div style="font-size:11px;color:var(--text3);">проект: '+escapeHtml(k.project)+'</div>':''}</td>
     <td>${k.to||k.from||'—'}</td>
     <td>${k.desc||'—'}${k.cancelled?`<div style="font-size:11px;color:var(--red);">отменена: ${escapeHtml(k.cancelReason)}</div>`:''}</td>
     <td class="${(k.type==='income'||k.type==='trip_payment')?'amount-pos':'amount-neg'}"${k.cancelled?' style="text-decoration:line-through"':''}>${fmtN(k.amount)}${walletCur(k.wallet)==='USD'?' $':''}</td>
@@ -9201,6 +9281,9 @@ async function _saveExpenseImpl(){
   const category=document.getElementById('exp-cat').value;
   const desc=document.getElementById('exp-desc').value;
   const kontragentId=(document.getElementById('exp-kontragent')||{}).value||'';
+  const catDef=(EXPENSE_CATS||[]).find(c=>c.id===category);
+  const project=catDef&&catDef.project?((document.getElementById('exp-project')||{}).value||'').trim():'';
+  if(catDef&&catDef.project&&!project){ alert('Укажите проект'); return; }
   if(kontragentId && walletCur(wallet)==='USD'){ alert('Расход за контрагента — только из сумового кошелька (акт сверки ведётся в сумах).'); return; }
   // Если выбран контрагент — этот же расход одновременно уменьшает его баланс
   // (Акт сверки), см. chargeKontragentFromKassa. Без привязки — как раньше,
@@ -9213,7 +9296,7 @@ async function _saveExpenseImpl(){
     const { data, error } = await sbClient.from('kassa').insert({
       company_id:CURRENT_PROFILE.company_id, wallet, type:'expense', date, category,
       to_name:toName,
-      description:desc, amount,
+      description:desc, amount, project:project||null,
     }).select().single();
     if (error) { alert('Не удалось сохранить расход: '+error.message); return; }
     KASSA.push(mapKassaFromDb(data));
