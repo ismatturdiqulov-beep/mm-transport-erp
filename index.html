@@ -4166,6 +4166,63 @@ function transportConflictWarning(truckId, trailerId, excludeFleetId){
 // Общий helper для отката передачи ТИР/Дозвола и для удаления рейса, к которому был привязан
 // документ — раньше удаление рейса возвращало ТИР/Дозвол в статус "Свободен", но забывало
 // вернуть деньги (найдено аудитом 2026-07-16).
+// После удаления ТИР/дозвола, внесённого по ошибке (шаг 3б-1): покупка раньше оставалась,
+// и деньги со счёта МИНТРАНС/AIRCUZ не возвращались. Предлагаем отменить покупку.
+// Дозвол — одна покупка на номер. ТИР покупается партией («Покупка N ТИР (...): №1, №2»):
+// отменяем покупку целиком, только если в системе не осталось ни одного ТИРа этой партии.
+async function offerCancelPurchase(kind, num){
+  let k=null, note='';
+  if(kind==='dozv'){
+    k=KASSA.find(x=>x.cat==='dozv_buy'&&!x.cancelled&&(x.desc||'').startsWith(`Покупка дозвола ${num} (`));
+  } else {
+    k=KASSA.find(x=>x.cat==='tir_buy'&&!x.cancelled&&((x.desc||'').split(': ')[1]||'').split(', ').includes(num));
+    if(k){
+      const nums=((k.desc||'').split(': ')[1]||'').split(', ');
+      const left=nums.filter(n=>n!==num&&TIRS.some(t=>t.num===n));
+      if(left.length){
+        alert(`ТИР ${num} был куплен партией (${nums.length} шт., ${fmtN(k.amount)} сум). В системе ещё есть ТИРы этой партии: ${left.join(', ')}.\n\nПокупку частично отменить нельзя. Если вся партия внесена ошибочно — удалите и остальные ТИРы, тогда система предложит отменить покупку целиком. Если ошиблись только в этом номере — исправьте остаток счёта корректировкой.`);
+        return;
+      }
+      note=nums.length>1?` (вся партия: ${nums.join(', ')})`:'';
+    }
+  }
+  if(!k) return;
+  if(!confirm(`Отменить и покупку?\n${k.desc}${note}\n${fmtN(k.amount)} сум вернутся на «${walletName(k.wallet)}».\n\nНажмите «Отмена», если документ настоящий и ошибочным было только его внесение повторно.`)) return;
+  const { data, error } = await sbClient.rpc('mm_cancel_kassa', { p_id:k.id, p_reason:`${kind==='tir'?'ТИР':'Дозвол'} ${num} удалён как внесённый ошибочно` });
+  if(error){ alert('Не удалось отменить покупку: '+error.message); return; }
+  applyCancelResult(data, '');
+  toast('Покупка отменена, деньги вернулись на счёт'); renderKassa();
+}
+// Откат передачи ТИР/дозвола (шаг 3б-1): начисление не стирается, а отменяется
+// встречной строкой (mm_cancel_finance с p_from_doc). Берётся только ПОСЛЕДНЕЕ
+// неотменённое начисление за этот документ — раньше под откат попадали и старые
+// законные начисления, если документ уже передавался и возвращался. Если документ
+// был передан вместе с рейсом — убирается и расход за него в рейсе, и связь с рейсом.
+function lastDocCharge(kind, num){
+  const prefix=(kind==='tir'?'ТИР ':'Дозвол ')+num+' (';
+  const list=FINANCE.filter(f=>f.cat===kind&&f.type==='charge'&&!f.cancelled&&f.desc&&f.desc.includes(prefix));
+  return list.length?list.reduce((a,b)=>(b.date>=a.date?b:a)):null;
+}
+async function cancelDocCharge(kind, doc, charge){
+  const reason=(prompt('Причина отката передачи (уйдёт контрагенту в уведомлении):', 'Передача внесена ошибочно')||'').trim();
+  if(!reason){ alert('Без причины откатить нельзя'); return false; }
+  if(charge){
+    const { data, error } = await sbClient.rpc('mm_cancel_finance', { p_id:charge.id, p_reason:reason, p_from_doc:true });
+    if(error){ alert('Не удалось отменить начисление: '+error.message); return false; }
+    applyCancelResult(data, reason);
+  }
+  // расход за документ в рейсе (создаётся при передаче вместе с рейсом) — убрать
+  if(doc.tripId){
+    const trip=TRIPS.find(x=>x.id===doc.tripId);
+    const exp=trip&&charge?(trip.expenses||[]).find(e=>e.cat===kind&&e.desc===charge.desc):null;
+    if(exp){
+      const { error } = await sbClient.from('trip_expenses').delete().eq('id', exp.id);
+      if(!error) trip.expenses=trip.expenses.filter(e=>e.id!==exp.id);
+    }
+    if(trip){ const key=kind==='tir'?'tirIds':'dozvIds'; trip[key]=(trip[key]||[]).filter(x=>x!==doc.id); }
+  }
+  return true;
+}
 async function rollbackFinanceRows(relatedFin){
   for(const f of relatedFin){
     const fl=FLEET.find(x=>x.id===f.fleetId);
@@ -8526,16 +8583,22 @@ function renderFleetHistory(){
   // "Откат передачи" на странице ТИР/Дозвол — иначе документ останется числиться
   // выданным, хотя начисление за него исчезнет (найдено аудитом 2026-07-16).
   const isDocLinked=o=>o.cat==='tir'||o.cat==='dozv';
-  document.getElementById('fh-tbody').innerHTML=period.map(o=>`<tr>
+  // Отмена вместо удаления (шаг 3б-1): отменённая строка остаётся серой с причиной,
+  // встречная помечена «↩ отмена»; обе видны в акте сверки (решение Исмата «А»).
+  const fhAction=o=>{
+    if(o.cancelled) return `<span class="tag gray" title="${escapeHtml(o.cancelReason||'')}">отменена</span>`;
+    if(o.cat==='reversal') return '<span class="tag gray">↩ отмена</span>';
+    if(isDocLinked(o)) return `<span style="font-size:10px;color:var(--text3);" title="Отменяется через «Откатить передачу» на странице ТИР/Дозвол">через ТИР/Дозвол</span>`;
+    return `<button class="btn xs" onclick="openEditFinanceEntry('${o.id}')" title="Исправить">✏️</button> <button class="btn xs" onclick="cancelFinanceEntry('${o.id}')" title="Отменить с причиной — запись останется в истории">Отменить</button>`;
+  };
+  document.getElementById('fh-tbody').innerHTML=period.map(o=>`<tr${o.cancelled?' style="opacity:.5"':''}>
     <td>${fmt(o.date)}</td>
     <td><span class="tag ${o.type==='payment'||o.type==='vacation'?'green':'amber'}">${o.type==='payment'?'Приход':o.type==='vacation'?'Отпуск':'Начисл.'}</span></td>
     <td>${cats[o.cat]||''}</td>
-    <td>${o.desc||'—'}</td>
+    <td>${o.desc||'—'}${o.cancelled?`<div style="font-size:11px;color:var(--red);">отменена: ${escapeHtml(o.cancelReason||'')}</div>`:''}</td>
     <td>${o.amount>0?`<span class="amount-neg">${fmtN(o.amount)}</span>`:'—'}</td>
     <td>${o.paid>0?`<span class="amount-pos">${fmtN(o.paid)}</span>`:'—'}</td>
-    <td style="white-space:nowrap;">${isDocLinked(o)
-      ?`<span style="font-size:10px;color:var(--text3);" title="Редактируется через Откат передачи на странице ТИР/Дозвол">через ТИР/Дозвол</span>`
-      :`<button class="btn xs" onclick="openEditFinanceEntry('${o.id}')" title="Исправить">✏️</button> <button class="btn xs danger" onclick="deleteFinanceEntry('${o.id}')" title="Удалить">🗑</button>`}</td>
+    <td style="white-space:nowrap;">${fhAction(o)}</td>
   </tr>`).join('')||`<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--text3)">Нет операций за выбранный период</td></tr>`;
 }
 
@@ -9235,7 +9298,15 @@ async function cancelKassaEntry(id){
   if(!reason.trim()){ alert('Без причины отменить нельзя'); return; }
   const { data, error } = await sbClient.rpc('mm_cancel_kassa', { p_id:id, p_reason:reason.trim() });
   if(error){ alert('Не удалось отменить: '+error.message); return; }
-  // обновить данные на экране тем, что вернула база
+  applyCancelResult(data, reason.trim());
+  if(ownerNotifyEnabled('kassa')) notifyOwner(`↩ Касса: отменена запись ${what}.\nПричина: ${reason.trim()}`);
+  toast('Запись отменена'); renderKassa(); renderFleet(); renderTrips();
+  if(typeof renderTenants==='function') renderTenants();
+}
+// Общее для всех отмен (касса, история ПС, откат передачи ТИР/дозвола): обновить
+// данные на экране тем, что вернула база, и уведомить контрагента (решение Исмата:
+// уведомлять с причиной). Возвращает отменённую строку finance (если была).
+function applyCancelResult(data, reason, opts={}){
   for(const r of data.kassa||[]){
     const m=mapKassaFromDb(r); const i=KASSA.findIndex(x=>x.id===m.id);
     if(i>=0) KASSA[i]=m; else KASSA.push(m);
@@ -9248,15 +9319,31 @@ async function cancelKassaEntry(id){
   }
   for(const r of data.fleet||[]){ const f=FLEET.find(x=>x.id===r.id); if(f){ f.balance=Number(r.balance)||0; f.ops=r.ops||f.ops; } }
   for(const r of data.trips||[]){ const t=TRIPS.find(x=>x.id===r.id); if(t) t.advancePaid=Number(r.advance_paid)||0; }
-  // уведомление контрагенту (решение Исмата: да, с причиной)
   const orig=finChanged.find(f=>f.cancelled);
-  if(orig&&orig.kontragentId){
+  if(orig&&orig.kontragentId&&!opts.silent){
     const amt=orig.type==='charge'?orig.amount:(orig.paid||orig.amount);
-    notifyKontragent(orig.kontragentId, `↩ Отменена ${orig.type==='charge'?'запись начисления':'оплата'}: ${fmtN(amt)} сум${orig.desc?' ('+orig.desc+')':''}.\nПричина: ${reason.trim()}\n💰 ${kgBalanceLine(orig.kontragentId)}`);
+    notifyKontragent(orig.kontragentId, `↩ Отменена ${orig.type==='charge'?'запись начисления':'оплата'}: ${fmtN(amt)} сум${orig.desc?' ('+orig.desc+')':''}.\nПричина: ${reason}\n💰 ${kgBalanceLine(orig.kontragentId)}`);
   }
-  if(ownerNotifyEnabled('kassa')) notifyOwner(`↩ Касса: отменена запись ${what}.\nПричина: ${reason.trim()}`);
-  toast('Запись отменена'); renderKassa(); renderFleet(); renderTrips();
-  if(typeof renderTenants==='function') renderTenants();
+  return orig||null;
+}
+// Отмена строки начисления/оплаты из истории ПС (шаг 3б-1) — вместо удаления.
+// Если к строке привязана запись кассы, база отменит и её (деньги вернутся в кошелёк).
+async function cancelFinanceEntry(id){
+  const o=FINANCE.find(x=>x.id===id); if(!o) return;
+  const amt=o.type==='charge'?o.amount:(o.paid||o.amount);
+  const linkedKassa=KASSA.some(k=>k.financeId===id&&!k.cancelled);
+  const reason=prompt(`Отменить запись?\n${o.type==='charge'?'Начисление':'Оплата'} ${fmtN(amt)} сум${o.desc?' — '+o.desc:''}\n`+
+    `В акте сверки появится встречная строка, долг пересчитается, контрагенту уйдёт уведомление.`+
+    (linkedKassa?'\nСвязанная запись в кассе тоже будет отменена (деньги вернутся в кошелёк).':'')+
+    `\n\nПричина (обязательно):`);
+  if(reason===null) return;
+  if(!reason.trim()){ alert('Без причины отменить нельзя'); return; }
+  const { data, error } = await sbClient.rpc('mm_cancel_finance', { p_id:id, p_reason:reason.trim(), p_from_doc:false });
+  if(error){ alert('Не удалось отменить: '+error.message); return; }
+  applyCancelResult(data, reason.trim());
+  toast('Запись отменена');
+  if(typeof renderFleetHistory==='function'&&_fhFleetId) renderFleetHistory();
+  renderKassa(); renderFleet(); if(typeof renderTenants==='function') renderTenants();
 }
 
 async function deleteKassaEntry(id){
@@ -10473,13 +10560,14 @@ async function deleteTir(id){
   const t=TIRS.find(x=>x.id===id); if(!t) return;
   const state=tirGetState(t);
   if(state!=='free'){alert('Нельзя удалить — ТИР уже передавался.');return;}
-  const hasFin=FINANCE.some(f=>f.desc&&f.desc.includes(`ТИР ${t.num} (`));
+  const hasFin=FINANCE.some(f=>!f.cancelled&&f.cat!=='reversal'&&f.desc&&f.desc.includes(`ТИР ${t.num} (`));
   if(hasFin){alert('Нельзя удалить — есть связанные финансовые операции.');return;}
   showConfirm('🗑 Удалить ТИР?',`ТИР ${t.num} (${t.type}) будет безвозвратно удалён. Продолжить?`,'Да, удалить',async ()=>{
     const { error } = await sbClient.from('tirs').delete().eq('id', id);
     if (error) { alert('Не удалось удалить: '+error.message); return; }
     TIRS=TIRS.filter(x=>x.id!==id);
     toast('ТИР удалён: '+t.num); renderTir();
+    offerCancelPurchase('tir', t.num);
   });
 }
 
@@ -10489,13 +10577,14 @@ function cancelTirTransfer(id){
   // Find and rollback the charge transaction
   // Точное совпадение "ТИР {num} (" вместо простого includes(t.num) — иначе номер
   // одного ТИРа, являющийся подстрокой другого (напр. "5" внутри "125"), даёт ложный матч.
-  const relatedFin=FINANCE.filter(f=>f.cat==='tir'&&f.desc&&f.desc.includes(`ТИР ${t.num} (`)&&f.type==='charge');
+  const lastCharge=lastDocCharge('tir', t.num);
+  const relatedFin=lastCharge?[lastCharge]:[];
   const doCancel=guardDoubleSubmit('cancelTirTransfer', async ()=>{
-    await rollbackFinanceRows(relatedFin);
+    if(!(await cancelDocCharge('tir', t, lastCharge))) return;
     // Reset TIR
-    const { error } = await sbClient.from('tirs').update({ person_name:'', plate:'', fleet_id:null, transferred:null, used:null, comp:0 }).eq('id', id);
+    const { error } = await sbClient.from('tirs').update({ person_name:'', plate:'', fleet_id:null, transferred:null, used:null, comp:0, trip_id:null }).eq('id', id);
     if (error) { alert('Не удалось откатить передачу: '+error.message); return; }
-    t.person=''; t.plate=''; t.fleetId=''; t.transferred=''; t.used=null; t.comp=0;
+    t.person=''; t.plate=''; t.fleetId=''; t.transferred=''; t.used=null; t.comp=0; t.tripId='';
     toast('Передача ТИР '+t.num+' отменена'); renderTir();
   });
   showConfirm('↺ Отменить передачу ТИР?',
@@ -10583,13 +10672,14 @@ async function deleteDoz(id){
   const d=DOZV.find(x=>x.id===id); if(!d) return;
   const state=dozGetState(d);
   if(state!=='free'&&state!=='mintrans'&&state!=='closed'){alert('Нельзя удалить — дозвол выдан или в офисе.');return;}
-  const hasFin=FINANCE.some(f=>f.desc&&f.desc.includes(`Дозвол ${d.num} (`));
+  const hasFin=FINANCE.some(f=>!f.cancelled&&f.cat!=='reversal'&&f.desc&&f.desc.includes(`Дозвол ${d.num} (`));
   if(hasFin){alert('Нельзя удалить — есть связанные финансовые операции.');return;}
   showConfirm('🗑 Удалить дозвол?',`Дозвол ${d.num} (${d.country}) будет безвозвратно удалён.`,'Да, удалить',async ()=>{
     const { error } = await sbClient.from('dozv').delete().eq('id', id);
     if (error) { alert('Не удалось удалить: '+error.message); return; }
     DOZV=DOZV.filter(x=>x.id!==id);
     toast('Дозвол удалён: '+d.num); renderDozv();
+    offerCancelPurchase('dozv', d.num);
   });
 }
 
@@ -10598,12 +10688,13 @@ function cancelDozTransfer(id){
   const state=dozGetState(d);
   if(state!=='issued'){alert('Откат возможен только если дозвол "На руках"');return;}
   // Точное совпадение "Дозвол {num} (" вместо простого includes(d.num) — та же причина, что и в cancelTirTransfer.
-  const relatedFin=FINANCE.filter(f=>f.cat==='dozv'&&f.desc&&f.desc.includes(`Дозвол ${d.num} (`)&&f.type==='charge');
+  const lastCharge=lastDocCharge('dozv', d.num);
+  const relatedFin=lastCharge?[lastCharge]:[];
   const doCancel=guardDoubleSubmit('cancelDozTransfer', async ()=>{
-    await rollbackFinanceRows(relatedFin);
-    const { error } = await sbClient.from('dozv').update({ person_name:'', plate:'', fleet_id:null, issued:null, used:null, comp:0 }).eq('id', id);
+    if(!(await cancelDocCharge('dozv', d, lastCharge))) return;
+    const { error } = await sbClient.from('dozv').update({ person_name:'', plate:'', fleet_id:null, issued:null, used:null, comp:0, trip_id:null }).eq('id', id);
     if (error) { alert('Не удалось откатить передачу: '+error.message); return; }
-    d.person=''; d.plate=''; d.fleetId=''; d.issued=''; d.used=null; d.comp=0;
+    d.person=''; d.plate=''; d.fleetId=''; d.issued=''; d.used=null; d.comp=0; d.tripId='';
     toast('Передача дозвола '+d.num+' отменена'); renderDozv();
   });
   showConfirm('↺ Отменить передачу дозвола?',
