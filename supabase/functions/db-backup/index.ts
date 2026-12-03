@@ -36,7 +36,7 @@ const TABLES = [
   'companies', 'company_settings', 'kontragenty', 'people', 'person_docs', 'transport', 'fleet',
   'trips', 'trip_legs', 'trip_expenses', 'trip_payments', 'trip_surcharges', 'tirs', 'dozv',
   'doz_planned', 'finance', 'kassa', 'kassa_wallets', 'maintenance', 'waybills', 'poa', 'labor',
-  'telegram_links', 'driver_messages', 'notification_log', 'profiles', 'mm_audit_log', 'mm_owners', 'mm_share_alloc',
+  'telegram_links', 'driver_messages', 'notification_log', 'profiles', 'mm_audit_log', 'mm_owners', 'mm_share_alloc', 'mm_vat_months',
 ];
 
 async function tg(method: string, payload: any) {
