@@ -9363,18 +9363,91 @@ function renderShares(){
     OWNERS.map(o=>tile(o.name+(o.isMain?' ⭐':''), ownerShare(o.id), 'сум на Р/С', ownerShare(o.id)<0?'red':'green')).join('')+
     tile('Неразобрано', unRest, un.length+' операц.', un.length?'amber':'')+
     tile('Р/С в системе', rsNow, Math.abs(diff)<1?'✅ сходится с долями':'⚠️ разница '+fmtN(diff), Math.abs(diff)<1?'blue':'red');
-  document.getElementById('shares-unassigned-count').textContent=un.length?`${un.length} шт.`:'всё разобрано ✅';
-  const quick=k=>OWNERS.map(o=>`<button class="btn xs" onclick="quickShareAssign('${k.id}','${o.id}')" title="Всё — ${escapeHtml(o.name)}">${escapeHtml(o.name)}</button>`).join(' ')+
-    ` <button class="btn xs" onclick="openShareAssign('${k.id}')">Разделить…</button>`;
+  const sureCount=un.filter(k=>Math.abs(allocSum(k.id))<0.5).map(shareSuggest).filter(s=>s&&s.sure).length;
+  document.getElementById('shares-unassigned-count').innerHTML=un.length?`${un.length} шт.${sureCount?` <button class="btn xs primary" onclick="acceptAllSureSuggestions()">✓ Принять уверенные подсказки (${sureCount})</button>`:''}`:'всё разобрано ✅';
+  const quick=k=>{
+    const s=Math.abs(allocSum(k.id))<0.5?shareSuggest(k):null;
+    const hint=s?`<div style="font-size:11px;margin-bottom:4px;">💡 ${escapeHtml(s.parts.map(p=>ownerName(p.owner_id)+(s.parts.length>1?' '+fmtN(Math.abs(p.amount)):'')).join(' + '))} <span style="color:var(--text3);">— ${escapeHtml(s.why)}${s.sure?'':' (проверьте)'}</span> <button class="btn xs ${s.sure?'primary':''}" onclick="acceptShareSuggestion('${k.id}')">✓ Принять</button></div>`:'';
+    return hint+OWNERS.map(o=>`<button class="btn xs" onclick="quickShareAssign('${k.id}','${o.id}')" title="Всё — ${escapeHtml(o.name)}">${escapeHtml(o.name)}</button>`).join(' ')+
+      ` <button class="btn xs" onclick="openShareAssign('${k.id}')">Разделить…</button>`;
+  };
   document.getElementById('shares-unassigned').innerHTML=un.slice().sort((a,b)=>a.date<b.date?1:-1).map(k=>{
     const part=allocSum(k.id);
     return `<tr><td>${fmt(k.date)}</td><td>${escapeHtml(k.to||k.from||'')}${k.desc?'<div style="font-size:11px;color:var(--text3);">'+escapeHtml(k.desc)+'</div>':''}</td>
       <td style="text-align:right;font-family:var(--mono);color:${kSigned(k)<0?'var(--red)':'var(--green)'}">${kSigned(k)<0?'−':'+'}${fmtN(k.amount)}${part?`<div style="font-size:10px;color:var(--text3);">размечено ${fmtN(Math.abs(part))}</div>`:''}</td>
-      <td style="white-space:nowrap;">${quick(k)}</td></tr>`;
+      <td style="min-width:260px;">${quick(k)}</td></tr>`;
   }).join('')||'<tr><td colspan="4" style="text-align:center;padding:18px;color:var(--text3);">Неразобранных операций нет</td></tr>';
   const f=document.getElementById('shares-owner-filter');
   if(f&&!f.options.length) f.innerHTML='<option value="">Все собственники</option>'+OWNERS.map(o=>`<option value="${o.id}">${escapeHtml(o.name)}</option>`).join('');
   renderShareHistory();
+}
+// ---- Подсказки «чьи деньги» (шаг 6б) ----
+// Возвращает {parts:[{owner_id, amount}], why, sure} или null. Ничего не размечает само —
+// только предлагает; принимает Исмат (по одной или «все уверенные» разом).
+function ownerByKontragent(kgId){ return OWNERS.find(o=>o.kontragentId&&o.kontragentId===kgId)||null; }
+function mainOwner(){ return OWNERS.find(o=>o.isMain)||OWNERS[0]; }
+function ownerByTruck(transportId){
+  const t=TRANSPORT.find(x=>x.id===transportId); if(!t||!t.respId) return null;
+  const o=ownerByKontragent(t.respId);
+  if(o) return {o, why:`машина ${t.callsign||t.plate} — ${o.name}`};
+  const kg=KONTRAGENTY.find(k=>k.id===t.respId);
+  return kg?{o:mainOwner(), why:`машина ${t.callsign||t.plate} — арендатор ${kg.name} (аренда — Исмат)`, weak:true}:null;
+}
+function shareSuggest(k){
+  const signed=kSigned(k), main=mainOwner();
+  const one=(o,why,sure)=>o?{parts:[{owner_id:o.id, amount:signed}], why, sure}:null;
+  const text=[k.desc,k.to,k.from].join(' ');
+  // 1) пополнение корпоративной карты — по таблице карт
+  const cards=SHARES.cards||{};
+  for(const [last4,oid] of Object.entries(cards)) if(text.includes(last4)) return one(OWNERS.find(o=>o.id===oid), `корп. карта …${last4}`, true);
+  // 2) МИНТРАНС / AIRCUZ — счета Исмата
+  const docWallets=[BUY_PRICES.dozvWallet, BUY_PRICES.tirWallet].filter(Boolean);
+  if(/МИНТРАНС|AIRCUZ|Казначейств/i.test(text)||(k.cat==='transfer'&&docWallets.some(w=>(k.to||'').includes(walletName(w).replace(/^\S+\s/,''))))) return one(main, 'пополнение МИНТРАНС/AIRCUZ — счёт Исмата', true);
+  // 3) по акту сверки: собственник — его; арендатор — Исмат
+  if(k.financeId){
+    const f=FINANCE.find(x=>x.id===k.financeId);
+    const o=f&&ownerByKontragent(f.kontragentId);
+    if(o) return one(o, `акт сверки: ${o.name}`, true);
+    const kg=f&&KONTRAGENTY.find(x=>x.id===f.kontragentId);
+    if(kg&&kg.type==='tenant') return one(main, `арендатор ${kg.name} — аренда Исмата`, true);
+  }
+  // 4) рейс / ТО — владелец машины
+  if(k.tripId){ const t=TRIPS.find(x=>x.id===k.tripId); const r=t&&ownerByTruck(t.truckId); if(r) return one(r.o, 'рейс: '+r.why, !r.weak); }
+  if(k.maintenanceId){ const m=MAINTENANCE.find(x=>x.id===k.maintenanceId); const r=m&&ownerByTruck(m.transportId); if(r) return one(r.o, 'ТО: '+r.why, !r.weak); }
+  // 5) общий расход — по процентам на дату
+  const cat=(EXPENSE_CATS||[]).find(c=>c.id===k.cat);
+  if(cat&&cat.shared){
+    const pc=currentPcts(k.date);
+    if(pc){
+      let rest=signed; const parts=OWNERS.map((o,i)=>{ const a=i===OWNERS.length-1?rest:Math.round(signed*(pc.p[o.id]||0)/100); rest-=a; return {owner_id:o.id, amount:a}; }).filter(p=>p.amount);
+      return {parts, why:`общий расход: ${OWNERS.map(o=>o.name+' '+(pc.p[o.id]||0)+'%').join(' / ')}`, sure:true};
+    }
+  }
+  // 6) этот контрагент раньше размечался на одного собственника
+  const who=(k.to||k.from||'').trim();
+  if(who){
+    const prev=shareOps().filter(x=>x.id!==k.id&&(x.to||x.from||'').trim()===who&&Math.abs(kSigned(x)-allocSum(x.id))<0.5);
+    const owners=new Set(prev.flatMap(x=>SHARE_ALLOC.filter(a=>a.kassaId===x.id&&a.kind==='kassa').map(a=>a.ownerId)));
+    if(prev.length&&owners.size===1){ const o=OWNERS.find(x=>x.id===[...owners][0]); return one(o, `«${who}» раньше всегда — ${o.name} (${prev.length} раз)`, false); }
+  }
+  return null;
+}
+async function acceptShareSuggestion(kid){
+  const k=KASSA.find(x=>x.id===kid); const s=k&&shareSuggest(k); if(!s) return;
+  const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:kid, p_parts:s.parts });
+  if(error){ alert('Не удалось: '+error.message); return; }
+  applyAllocResult(kid, data); renderShares(); toast('Принято: '+s.why);
+}
+async function acceptAllSureSuggestions(){
+  const list=unassignedOps().filter(k=>Math.abs(allocSum(k.id))<0.5).map(k=>({k, s:shareSuggest(k)})).filter(x=>x.s&&x.s.sure);
+  if(!list.length){ toast('Уверенных подсказок нет'); return; }
+  if(!confirm(`Принять ${list.length} уверенных подсказок?\n\n`+list.slice(0,12).map(x=>`• ${fmt(x.k.date)} ${fmtN(x.k.amount)} — ${x.s.why}`).join('\n')+(list.length>12?`\n… и ещё ${list.length-12}`:''))) return;
+  let ok=0;
+  for(const {k,s} of list){
+    const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:k.id, p_parts:s.parts });
+    if(!error){ applyAllocResult(k.id, data); ok++; }
+  }
+  renderShares(); toast(`Принято: ${ok} из ${list.length}`);
 }
 const SHARE_KIND={opening:'Стартовая доля',kassa:'Операция Р/С',transfer:'Передача',dozv:'Дозвол',tir:'ТИР',shared_exp:'Общий расход',correction:'Корректировка'};
 function renderShareHistory(){
@@ -9452,7 +9525,11 @@ function openShareSettings(){
     <div style="font-size:11.5px;color:var(--text3);margin-bottom:6px;">Новые проценты действуют с указанной даты; прошлые месяцы не пересчитываются. Сумма — 100%.</div>
     ${OWNERS.map(o=>`<div class="form-row" style="display:flex;align-items:center;gap:8px;"><label style="width:110px;margin:0;">${escapeHtml(o.name)}</label><input type="text" inputmode="decimal" class="ss-pct" data-owner="${o.id}" value="${pc?(pc.p[o.id]??''):''}" style="width:90px;"> %</div>`).join('')}
     <div style="display:flex;gap:8px;align-items:flex-end;"><div class="form-row"><label>Действуют с</label><input type="date" id="ss-pct-from" value="${todayStr}"></div><button class="btn green-btn" style="margin-bottom:8px;" onclick="saveSharePcts()">💾 Сохранить проценты</button></div>
-    ${(SHARES.pcts||[]).length?`<div style="font-size:11px;color:var(--text3);">История: ${(SHARES.pcts||[]).map(x=>'с '+fmt(x.from)+': '+OWNERS.map(o=>(x.p[o.id]??0)+'%').join('/')).join(' · ')}</div>`:''}`;
+    <div style="font-size:12px;font-weight:600;margin:16px 0 6px;border-top:1px solid var(--border);padding-top:12px;">3. Корпоративные карты (по последним 4 цифрам)</div>
+    <div style="font-size:11.5px;color:var(--text3);margin-bottom:6px;">Пополнение карты с Р/С подсказывается как деньги её владельца. Если карту передадите другому — поменяйте здесь.</div>
+    ${Object.entries(SHARES.cards||{}).map(([c,oid])=>`<div style="display:flex;gap:8px;align-items:center;margin-bottom:4px;"><b style="width:60px;">…${c}</b><select onchange="setShareCard('${c}',this.value)">${OWNERS.map(o=>`<option value="${o.id}"${o.id===oid?' selected':''}>${escapeHtml(o.name)}</option>`).join('')}</select><button class="btn xs" onclick="setShareCard('${c}','')">Убрать</button></div>`).join('')||'<div style="font-size:12px;color:var(--text3);">карт нет</div>'}
+    <div style="display:flex;gap:8px;align-items:center;margin-top:6px;"><input type="text" id="ss-card" maxlength="4" placeholder="1234" style="width:70px;"><select id="ss-card-owner">${OWNERS.map(o=>`<option value="${o.id}">${escapeHtml(o.name)}</option>`).join('')}</select><button class="btn xs" onclick="setShareCard(document.getElementById('ss-card').value,document.getElementById('ss-card-owner').value)">+ Добавить карту</button></div>
+    ${(SHARES.pcts||[]).length?`<div style="font-size:11px;color:var(--text3);margin-top:10px;">История процентов: ${(SHARES.pcts||[]).map(x=>'с '+fmt(x.from)+': '+OWNERS.map(o=>(x.p[o.id]??0)+'%').join('/')).join(' · ')}</div>`:''}`;
   document.getElementById('modal-share-settings').classList.add('open');
 }
 async function saveShareOpening(){
@@ -9477,6 +9554,13 @@ async function lockShareOpening(){
   if(!sum){ alert('Сначала сохраните стартовые доли'); return; }
   if(!confirm('Зафиксировать стартовые доли? После этого их нельзя будет менять — только корректировки через «Передачу между долями».')) return;
   SHARES.locked=true; await saveCompanySettings(); openShareSettings(); renderShares(); toast('Стартовые доли зафиксированы');
+}
+async function setShareCard(last4, ownerId){
+  last4=String(last4||'').trim();
+  if(!/^\d{4}$/.test(last4)){ alert('Укажите последние 4 цифры карты'); return; }
+  SHARES.cards={...(SHARES.cards||{})};
+  if(ownerId) SHARES.cards[last4]=ownerId; else delete SHARES.cards[last4];
+  await saveCompanySettings(); openShareSettings(); renderShares(); toast(ownerId?`Карта …${last4}: ${ownerName(ownerId)}`:`Карта …${last4} убрана`);
 }
 async function saveSharePcts(){
   const p={}; let sum=0;
