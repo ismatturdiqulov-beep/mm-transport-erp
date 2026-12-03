@@ -5214,7 +5214,7 @@ function transferTir() {
           person_name:kg.name, type:'charge', category:'tir', description:`ТИР ${t.num} (${t.type})`,
           amount:price, paid:0,
         }).select().single();
-        if (!finErr) FINANCE.push(mapFinanceFromDb(finData));
+        if (!finErr){ FINANCE.push(mapFinanceFromDb(finData)); await shareAfterDocCharge(finData.id); }
         // Добавляем в расходы рейса если привязан
         if(tripId){
           const trip=TRIPS.find(x=>x.id===tripId);
@@ -5380,7 +5380,7 @@ async function performDozvTransfer(d, fl, tripId, date){
         company_id:CURRENT_PROFILE.company_id, date, fleet_id:fl.id, kontragent_id:fl.kontragentId,
         person_name:kg.name, type:'charge', category:'dozv', description:desc, amount:price, paid:0,
       }).select().single();
-      if (!finErr) FINANCE.push(mapFinanceFromDb(finData));
+      if (!finErr){ FINANCE.push(mapFinanceFromDb(finData)); await shareAfterDocCharge(finData.id); }
       // Добавляем в расходы рейса если привязан
       if(tripId){
         const trip=TRIPS.find(x=>x.id===tripId);
@@ -8732,7 +8732,7 @@ function renderFleetHistory(){
     <div class="bs-card"><div class="bsl">Начислено за период</div><div class="bsv red">${fmtN(pCharged)}</div></div>
     <div class="bs-card"><div class="bsl">Оплачено за период</div><div class="bsv green">${fmtN(pPaid)}</div></div>
     <div class="bs-card"><div class="bsl">Общий долг</div><div class="bsv ${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))}${totalBalance<0?' (долг)':' (+)'}</div></div>`;
-  const cats={reversal:'↩ Отмена',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
   // Начисления/возвраты по ТИР и ДОЗВОЛУ редактируются/удаляются только через
   // "Откат передачи" на странице ТИР/Дозвол — иначе документ останется числиться
   // выданным, хотя начисление за него исчезнет (найдено аудитом 2026-07-16).
@@ -8770,7 +8770,7 @@ function printFleetHistory(){
   const pCharged=period.reduce((s,o)=>s+o.amount,0);
   const pPaid=period.reduce((s,o)=>s+o.paid,0);
   const totalBalance=(allOps.reduce((s,o)=>s+o.paid,0))-(allOps.reduce((s,o)=>s+o.amount,0));
-  const cats={reversal:'↩ Отмена',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
   const rows=period.map(o=>`<tr><td>${fmt(o.date)}</td><td>${o.type==='payment'?'Приход':o.type==='vacation'?'Отпуск':'Начисл.'}</td><td>${cats[o.cat]||''}</td><td>${o.desc||'—'}</td><td style="color:red">${o.amount>0?fmtN(o.amount):''}</td><td style="color:green">${o.paid>0?fmtN(o.paid):''}</td></tr>`).join('');
   const win=window.open('','_blank','width=720,height=560');
   win.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${name} — История</title>
@@ -9463,6 +9463,31 @@ function renderShareHistory(){
 function applyAllocResult(kid, rows){
   SHARE_ALLOC=SHARE_ALLOC.filter(a=>!(a.kassaId===kid&&a.kind==='kassa')).concat((rows||[]).map(mapShareAlloc));
 }
+// ---- Автоматика долей (шаг 6в, 0091) ----
+// После начисления за дозвол/ТИР: если ПС собственника (не Исмата) и дата ≥ старта долей —
+// база переносит льготную цену с его доли Исмату и закрывает начисление оплатой с доли.
+async function shareAfterDocCharge(financeId){
+  if(!financeId||!OWNERS.length) return;
+  const { data, error } = await sbClient.rpc('mm_share_doc_charge', { p_finance_id:financeId });
+  if(error){ console.error('mm_share_doc_charge', error); toast('⚠️ Доли: перенос за документ не выполнен — '+error.message); return; }
+  if(!data) return;
+  (data.finance||[]).forEach(r=>FINANCE.push(mapFinanceFromDb(r)));
+  (data.fleet||[]).forEach(r=>{ const f=FLEET.find(x=>x.id===r.id); if(f){ f.balance=Number(r.balance)||0; f.ops=r.ops||f.ops; } });
+  (data.alloc||[]).forEach(r=>SHARE_ALLOC.push(mapShareAlloc(r)));
+}
+// После общего расхода не с Р/С: доли остальных по процентам переходят Исмату.
+async function shareAfterSharedExpense(kassaId){
+  if(!kassaId||!OWNERS.length) return;
+  const { data, error } = await sbClient.rpc('mm_share_shared_expense', { p_kassa_id:kassaId });
+  if(error){ console.error('mm_share_shared_expense', error); return; }
+  (data||[]).forEach(r=>SHARE_ALLOC.push(mapShareAlloc(r)));
+}
+// После отмен (касса, акт, рейс, ТО): движения долей могли измениться в базе — перечитать.
+async function refreshShareAlloc(){
+  if(!OWNERS.length) return;
+  const res=await fetchAllRows('mm_share_alloc');
+  if(!res.error&&res.data){ SHARE_ALLOC=res.data.map(mapShareAlloc); const p=document.getElementById('page-shares'); if(p&&p.classList.contains('active')) renderShares(); }
+}
 async function quickShareAssign(kid, ownerId){
   const k=KASSA.find(x=>x.id===kid); if(!k) return;
   const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:kid, p_parts:[{owner_id:ownerId, amount:kSigned(k)}] });
@@ -9755,6 +9780,7 @@ async function _saveExpenseImpl(){
     }).select().single();
     if (error) { alert('Не удалось сохранить расход: '+error.message); return; }
     KASSA.push(mapKassaFromDb(data));
+    if(catDef&&catDef.shared) await shareAfterSharedExpense(data.id);
     if(ownerNotifyEnabled('kassa')) notifyOwner(`➖ Касса (${walletName(wallet)}): расход ${fmtN(amount)} ${curLabel(wallet)}${toName?', '+toName:''}${desc?' ('+desc+')':''}.`);
   }
   closeModal('modal-add-expense');
@@ -9861,6 +9887,7 @@ function applyCancelResult(data, reason, opts={}){
     const amt=orig.type==='charge'?orig.amount:(orig.paid||orig.amount);
     notifyKontragent(orig.kontragentId, `↩ Отменена ${orig.type==='charge'?'запись начисления':'оплата'}: ${fmtN(amt)} сум${orig.desc?' ('+orig.desc+')':''}.\nПричина: ${reason}\n💰 ${kgBalanceLine(orig.kontragentId)}`);
   }
+  refreshShareAlloc();
   return orig||null;
 }
 // Отмена строки начисления/оплаты из истории ПС (шаг 3б-1) — вместо удаления.
@@ -10501,7 +10528,7 @@ function renderFinance(){
   if(fP) data=data.filter(f=>f.person===fP);
   if(fT) data=data.filter(f=>f.type===fT);
   if(fM) data=data.filter(f=>f.date.startsWith(fM));
-  const cats={reversal:'↩ Отмена',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',vacation:'Отпуск',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',vacation:'Отпуск',adjustment:'Корректировка','':''};
   const fleetLabel=f=>{ if(!f.fleetId) return ''; const u=FLEET.find(x=>x.id===f.fleetId); return u?`<br><span style="font-size:10px;color:var(--text3)">${u.label}</span>`:''; };
   document.getElementById('finance-tbody').innerHTML=data.map(f=>`<tr>
     <td>${fmt(f.date)}</td>
