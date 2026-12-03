@@ -1015,6 +1015,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         <button class="btn red-btn" onclick="openModal('modal-add-expense')">+ Расход</button>
         <button class="btn" onclick="openKassaPayoutModal()">💵 Выдача</button>
         <button class="btn" onclick="openModal('modal-kassa-transfer')">🔄 Перевод</button>
+        <button class="btn" onclick="openExchangeModal()" title="Обналичка / перечисление через контрагента или обмен валют">🔁 Обмен</button>
         <button class="btn" onclick="openWalletSettings()">⚙️ Кошельки</button>
       </div>
     </div>
@@ -1693,6 +1694,25 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- KASSA TRANSFER -->
+<div class="overlay" id="modal-kassa-exchange">
+  <div class="modal">
+    <div class="modal-head"><h3>🔁 Обмен</h3><span class="modal-close" onclick="closeModal('modal-kassa-exchange')">×</span></div>
+    <div class="modal-body">
+      <div style="font-size:11.5px;color:var(--text3);margin-bottom:10px;">Деньги не тратятся, а меняют форму: <b>перечисление ↔ наличные</b> через контрагента (разница — комиссия) или <b>обмен валют</b>. Обе половины связаны: отмена одной отменяет обе.</div>
+      <div class="form-grid-2">
+        <div class="form-row"><label>Отдаю — откуда *</label><select id="ex-from" onchange="exchangePreview()"></select></div>
+        <div class="form-row"><label>Сумма, которую отдаю *</label><input type="text" inputmode="numeric" class="fmt-money" id="ex-out" oninput="exchangePreview()"></div>
+        <div class="form-row"><label>Получаю — куда *</label><select id="ex-to" onchange="exchangePreview()"></select></div>
+        <div class="form-row"><label>Сумма, которую получаю *</label><input type="text" inputmode="numeric" class="fmt-money" id="ex-in" oninput="exchangePreview()"></div>
+        <div class="form-row"><label>Контрагент / кто</label><input type="text" id="ex-who" placeholder="Фирма или человек"></div>
+        <div class="form-row"><label>Дата *</label><input type="date" id="ex-date"></div>
+      </div>
+      <div class="form-row"><label>Описание</label><input type="text" id="ex-desc" placeholder="Обналичка за ..."></div>
+      <div id="ex-preview" class="info-box" style="margin-top:6px;"></div>
+    </div>
+    <div class="modal-foot"><button class="btn" onclick="closeModal('modal-kassa-exchange')">Отмена</button><button class="btn primary" onclick="saveExchange()">Записать обмен</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-kassa-transfer">
   <div class="modal">
     <div class="modal-head"><h3>🔄 Перевод между кошельками</h3><span class="modal-close" onclick="closeModal('modal-kassa-transfer')">×</span></div>
@@ -9153,6 +9173,63 @@ const commitImport = guardDoubleSubmit('commitImport', (...a)=>_commitImportImpl
 
 // ========= KASSA =========
 const WALLET_NAMES={cash:'💵 Наличные',card:'💳 Картага',bank:'🏦 Р/С'};
+// ---- Обмен (шаг 5в): перечисление ↔ наличные через контрагента или обмен валют ----
+// Две записи кассы (category 'exchange'): «отдаю» — расход, «получаю» — приход, связаны
+// pair_id (отмена одной отменяет обе). Комиссия/курс считаются из двух сумм и пишутся в
+// описание; отдельной записью комиссия не ведётся — она и есть разница сумм.
+function openExchangeModal(){
+  const ws=KASSA_WALLETS.filter(w=>w.active!==false).sort((a,b)=>(a.order||99)-(b.order||99));
+  const opts=sel=>ws.map(w=>`<option value="${w.id}"${w.id===sel?' selected':''}>${w.icon||'💰'} ${w.name}${(w.currency||'UZS')==='USD'?' ($)':''}</option>`).join('');
+  document.getElementById('ex-from').innerHTML=opts('cash');
+  document.getElementById('ex-to').innerHTML=opts('bank');
+  ['ex-out','ex-in','ex-who','ex-desc'].forEach(id=>document.getElementById(id).value='');
+  document.getElementById('ex-date').value=todayStr;
+  exchangePreview();
+  openModal('modal-kassa-exchange');
+}
+function exchangeCalc(){
+  const from=document.getElementById('ex-from').value, to=document.getElementById('ex-to').value;
+  const out=numVal('ex-out'), inc=numVal('ex-in');
+  const cf=walletCur(from), ct=walletCur(to);
+  let text='', note='';
+  if(from&&to&&from===to) text='⚠️ Кошельки «откуда» и «куда» совпадают';
+  else if(out>0&&inc>0){
+    if(cf===ct){
+      const d=inc-out;
+      note=d===0?'без комиссии':(d>0?`комиссия +${fmtN(d)} ${cf==='USD'?'$':'сум'} (доход)`:`комиссия −${fmtN(-d)} ${cf==='USD'?'$':'сум'} (расход)`);
+      text=`Отдаю ${fmtW(out,from)} → получаю ${fmtW(inc,to)}: <b>${note}</b>`;
+    } else {
+      const rate=cf==='USD'?inc/out:out/inc;
+      note=`курс ${fmtN(rate)} сум за $`;
+      text=`Отдаю ${fmtW(out,from)} → получаю ${fmtW(inc,to)}: <b>${note}</b>`;
+    }
+  }
+  return {from,to,out,inc,cf,ct,text,note};
+}
+function exchangePreview(){
+  const el=document.getElementById('ex-preview'); if(!el) return;
+  const c=exchangeCalc();
+  el.innerHTML=c.text||'Укажите обе суммы — здесь появится комиссия или курс';
+}
+async function _saveExchangeImpl(){
+  const c=exchangeCalc();
+  if(!c.from||!c.to||c.from===c.to){ alert('Выберите разные кошельки'); return; }
+  if(!(c.out>0)||!(c.inc>0)){ alert('Укажите обе суммы'); return; }
+  const date=document.getElementById('ex-date').value||todayStr;
+  const who=document.getElementById('ex-who').value.trim(), d=document.getElementById('ex-desc').value.trim();
+  const base=[d||(c.cf===c.ct?'Обмен перечисление ↔ наличные':'Обмен валют'), who?'('+who+')':'', c.note?'— '+c.note:''].filter(Boolean).join(' ');
+  const pairId=crypto.randomUUID();
+  const { data, error } = await sbClient.from('kassa').insert([
+    { company_id:CURRENT_PROFILE.company_id, wallet:c.from, type:'expense', date, category:'exchange', to_name:who||walletName(c.to), description:`${base} → ${walletName(c.to)}`, amount:c.out, pair_id:pairId },
+    { company_id:CURRENT_PROFILE.company_id, wallet:c.to, type:'income', date, category:'exchange', from_name:who||walletName(c.from), description:`${base} ← ${walletName(c.from)}`, amount:c.inc, pair_id:pairId },
+  ]).select();
+  if(error){ alert('Не удалось записать обмен: '+error.message); return; }
+  data.forEach(r=>KASSA.push(mapKassaFromDb(r)));
+  if(ownerNotifyEnabled('kassa')) notifyOwner(`🔁 Касса: обмен ${fmtW(c.out,c.from)} (${walletName(c.from)}) → ${fmtW(c.inc,c.to)} (${walletName(c.to)})${who?', '+who:''}${c.note?' — '+c.note:''}`);
+  closeModal('modal-kassa-exchange'); toast('Обмен записан'); renderKassa();
+}
+const saveExchange = guardDoubleSubmit('saveExchange', (...a)=>_saveExchangeImpl(...a));
+
 // ---- Свои категории расходов (шаг 5б) ----
 // Встроенные (EXP_CATS) остаются; свои — из настроек компании, показываются первыми.
 function catLabel(id){
@@ -9164,7 +9241,7 @@ function fillExpenseCats(){
   const sel=document.getElementById('exp-cat'); if(!sel) return;
   const cur=sel.value;
   const mine=(EXPENSE_CATS||[]).filter(c=>!c.hidden);
-  const builtIn=Object.entries(EXP_CATS).filter(([id])=>id!=='transfer');
+  const builtIn=Object.entries(EXP_CATS).filter(([id])=>id!=='transfer'&&id!=='exchange');
   sel.innerHTML=(mine.length?`<optgroup label="Мои категории">${mine.map(c=>`<option value="${c.id}">${c.icon?c.icon+' ':''}${escapeHtml(c.name)}${c.shared?' (общий)':''}</option>`).join('')}</optgroup>`:'')+
     `<optgroup label="Общие">${builtIn.map(([id,l])=>`<option value="${id}">${l}</option>`).join('')}</optgroup>`;
   if(cur&&[...sel.options].some(o=>o.value===cur)) sel.value=cur;
@@ -9206,7 +9283,7 @@ async function addExpenseCat(){
   nameEl.value=''; iconEl.value=''; document.getElementById('new-expcat-shared').checked=false; document.getElementById('new-expcat-project').checked=false;
   await saveCompanySettings(); renderExpenseCatsList(); fillExpenseCats(); toast('Категория добавлена: '+name);
 }
-const EXP_CATS={fuel:'⛽ Топливо',repair:'🔧 Ремонт',salary:'👤 Зарплата',tir_buy:'📋 Покупка ТИР',dozv_buy:'📄 Покупка ДОЗВОЛА',tax:'🏛 Налоги',office:'🏢 Офис',comm:'📱 Связь',transfer:'🔄 Перевод',other:'📦 Прочее'};
+const EXP_CATS={fuel:'⛽ Топливо',repair:'🔧 Ремонт',salary:'👤 Зарплата',tir_buy:'📋 Покупка ТИР',dozv_buy:'📄 Покупка ДОЗВОЛА',tax:'🏛 Налоги',office:'🏢 Офис',comm:'📱 Связь',transfer:'🔄 Перевод',exchange:'🔁 Обмен',other:'📦 Прочее'};
 
 function kassaBalance(wallet){
   const init=KASSA_INIT[wallet]||0;
