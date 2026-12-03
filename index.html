@@ -3073,6 +3073,10 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
           <div class="form-row"><label>Название *</label>
             <input type="text" id="new-wallet-name" placeholder="Касса USD, Карта UZS...">
           </div>
+          <div class="form-row"><label>Валюта</label>
+            <select id="new-wallet-currency"><option value="UZS">Сумы</option><option value="USD">Доллары ($)</option></select>
+            <div style="font-size:11px;color:var(--text3);margin-top:3px;">Долларовый кошелёк — только для простых приходов/расходов. Рейсы, контрагенты, ТИР/дозволы — только сумы. Валюту потом поменять нельзя.</div>
+          </div>
         </div>
         <button class="btn primary" style="margin-top:6px;" onclick="addNewWallet()">+ Добавить</button>
       </div>
@@ -3324,8 +3328,12 @@ function mapKassaFromDb(r) {
 }
 
 function mapWalletFromDb(r) {
-  return { id: r.id, name: r.name||'', icon: r.icon||'💰', active: r.active, hidden: r.hidden, order: r.sort_order||0, initialBalance: r.initial_balance||0 };
+  return { id: r.id, name: r.name||'', icon: r.icon||'💰', active: r.active, hidden: r.hidden, order: r.sort_order||0, initialBalance: r.initial_balance||0, currency: r.currency||'UZS' };
 }
+// Валюта кошелька (шаг 5а, 0087): суммы долларового кошелька хранятся в долларах.
+function walletCur(id){ return ((KASSA_WALLETS||[]).find(w=>w.id===id)||{}).currency||'UZS'; }
+function curLabel(id){ return walletCur(id)==='USD'?'$':'сум'; }
+function fmtW(amount, walletId){ return fmtN(amount)+' '+curLabel(walletId); }
 
 function mapCompanyFromDb(r) {
   return {
@@ -9141,8 +9149,8 @@ function renderKassa(){
     const inc=KASSA.filter(k=>live(k)&&(k.type==='income'||k.type==='trip_payment')).reduce((s,k)=>s+k.amount,0);
     const exp=KASSA.filter(k=>live(k)&&(k.type==='expense'||k.type==='payout')).reduce((s,k)=>s+k.amount,0);
     return `<div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:16px 18px;flex:1;min-width:160px;">
-      <div style="font-size:13px;font-weight:600;margin-bottom:10px;">${w.icon} ${w.name}</div>
-      <div style="font-size:24px;font-weight:700;font-family:var(--mono);color:${bal<0?'var(--red)':'var(--text)'};margin-bottom:8px;">${fmtN(bal)}</div>
+      <div style="font-size:13px;font-weight:600;margin-bottom:10px;">${w.icon} ${w.name}${(w.currency||'UZS')==='USD'?' <span class="tag blue" style="font-size:10px;">$</span>':''}</div>
+      <div style="font-size:24px;font-weight:700;font-family:var(--mono);color:${bal<0?'var(--red)':'var(--text)'};margin-bottom:8px;">${fmtN(bal)}${(w.currency||'UZS')==='USD'?' $':''}</div>
       <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text3);">
         <span>Приходы: <b style="color:var(--green)">${fmtN(inc)}</b></span>
         <span>Расходы: <b style="color:var(--red)">${fmtN(exp)}</b></span>
@@ -9180,7 +9188,7 @@ function renderKassa(){
     <td>${k.cat==='reversal'?'↩ Отмена':(EXP_CATS[k.cat]||k.cat||'—')}</td>
     <td>${k.to||k.from||'—'}</td>
     <td>${k.desc||'—'}${k.cancelled?`<div style="font-size:11px;color:var(--red);">отменена: ${escapeHtml(k.cancelReason)}</div>`:''}</td>
-    <td class="${(k.type==='income'||k.type==='trip_payment')?'amount-pos':'amount-neg'}"${k.cancelled?' style="text-decoration:line-through"':''}>${fmtN(k.amount)}</td>
+    <td class="${(k.type==='income'||k.type==='trip_payment')?'amount-pos':'amount-neg'}"${k.cancelled?' style="text-decoration:line-through"':''}>${fmtN(k.amount)}${walletCur(k.wallet)==='USD'?' $':''}</td>
     <td>${actionCell(k)}</td>
   </tr>`).join('')||'<tr><td colspan="8" style="text-align:center;padding:30px;color:var(--text3)">Нет операций</td></tr>';
 }
@@ -9193,6 +9201,7 @@ async function _saveExpenseImpl(){
   const category=document.getElementById('exp-cat').value;
   const desc=document.getElementById('exp-desc').value;
   const kontragentId=(document.getElementById('exp-kontragent')||{}).value||'';
+  if(kontragentId && walletCur(wallet)==='USD'){ alert('Расход за контрагента — только из сумового кошелька (акт сверки ведётся в сумах).'); return; }
   // Если выбран контрагент — этот же расход одновременно уменьшает его баланс
   // (Акт сверки), см. chargeKontragentFromKassa. Без привязки — как раньше,
   // просто расход в кассе, никак не связанный с контрагентами.
@@ -9208,7 +9217,7 @@ async function _saveExpenseImpl(){
     }).select().single();
     if (error) { alert('Не удалось сохранить расход: '+error.message); return; }
     KASSA.push(mapKassaFromDb(data));
-    if(ownerNotifyEnabled('kassa')) notifyOwner(`➖ Касса (${walletName(wallet)}): расход ${fmtN(amount)} сум${toName?', '+toName:''}${desc?' ('+desc+')':''}.`);
+    if(ownerNotifyEnabled('kassa')) notifyOwner(`➖ Касса (${walletName(wallet)}): расход ${fmtN(amount)} ${curLabel(wallet)}${toName?', '+toName:''}${desc?' ('+desc+')':''}.`);
   }
   closeModal('modal-add-expense');
   document.getElementById('exp-amount').value='';
@@ -9241,7 +9250,7 @@ async function _saveKassaIncomeModalImpl(){
   if(ownerNotifyEnabled('kassa')){
     const from=document.getElementById('ki-from').value;
     const desc=document.getElementById('ki-desc').value;
-    notifyOwner(`➕ Касса (${walletName(document.getElementById('ki-wallet').value)}): приход ${fmtN(amount)} сум${from?', от '+from:''}${desc?' ('+desc+')':''}.`);
+    notifyOwner(`➕ Касса (${walletName(document.getElementById('ki-wallet').value)}): приход ${fmtN(amount)} ${curLabel(document.getElementById('ki-wallet').value)}${from?', от '+from:''}${desc?' ('+desc+')':''}.`);
   }
   closeModal('modal-kassa-income');
   document.getElementById('ki-amount').value='';
@@ -10160,7 +10169,8 @@ let BUY_PRICES = ld('mm_buy_prices', {tir:{}, epermit:0, paper:0, tirWallet:'ban
 // 2026-07-21: покупка ТИР/Дозвола должна списываться с отдельного кошелька,
 // чтобы примерно видеть остаток на ЛС в этих организациях.
 function walletOptionsHtml(selected){
-  return KASSA_WALLETS.filter(w=>w.active!==false).sort((a,b)=>(a.order||99)-(b.order||99))
+  // покупка ТИР/дозвола — только сумовые кошельки (шаг 5а)
+  return KASSA_WALLETS.filter(w=>w.active!==false&&(w.currency||'UZS')==='UZS').sort((a,b)=>(a.order||99)-(b.order||99))
     .map(w=>`<option value="${w.id}"${w.id===selected?' selected':''}>${w.icon||'💰'} ${w.name}</option>`).join('');
 }
 
@@ -13562,7 +13572,7 @@ function renderWalletSettingsList(){
         </button>
       </div>
       <div style="font-size:11px;color:var(--text3);min-width:70px;text-align:right;">
-        ${fmtN(kassaBalance(w.id))} сум
+        ${fmtW(kassaBalance(w.id), w.id)}
       </div>
     </div>`).join('');
 }
@@ -13603,13 +13613,14 @@ async function addNewWallet(){
   const name = (document.getElementById('new-wallet-name')||{}).value.trim();
   const icon = (document.getElementById('new-wallet-icon')||{}).value||'💰';
   if(!name){ alert('Введите название кошелька'); return; }
+  const currency = (document.getElementById('new-wallet-currency')||{}).value||'UZS';
   const id = 'w'+Date.now();
   const { error } = await sbClient.from('kassa_wallets').insert({
     id, company_id:CURRENT_PROFILE.company_id, name, icon, active:true,
-    sort_order:KASSA_WALLETS.length+1, initial_balance:0,
+    sort_order:KASSA_WALLETS.length+1, initial_balance:0, currency,
   });
   if (error) { alert('Не удалось добавить кошелёк: '+error.message); return; }
-  KASSA_WALLETS.push({id, name, icon, active:true, order:KASSA_WALLETS.length+1, initialBalance:0});
+  KASSA_WALLETS.push({id, name, icon, active:true, order:KASSA_WALLETS.length+1, initialBalance:0, currency});
   KASSA_INIT[id] = 0;
   document.getElementById('new-wallet-name').value='';
   renderWalletSettingsList();
@@ -13618,16 +13629,20 @@ async function addNewWallet(){
 
 // Обновляем select-ы кошельков (кроме te-wallet у которого есть спец.опция "Аванс водителя")
 function refreshWalletSelects(){
-  const wallets = KASSA_WALLETS.filter(w=>w.active!==false).sort((a,b)=>(a.order||99)-(b.order||99));
-  const makeOpts = (selectedId, includeEmpty, emptyLabel) => {
+  const allWallets = KASSA_WALLETS.filter(w=>w.active!==false).sort((a,b)=>(a.order||99)-(b.order||99));
+  // Долларовые кошельки (шаг 5а) — только в простом приходе/расходе и фильтре кассы.
+  // Рейсы, контрагенты, ТО, ТИР/дозволы, авансы, переводы — только сумовые кошельки.
+  const USD_OK = new Set(['exp-wallet','ki-wallet']);
+  const wallets = allWallets.filter(w=>(w.currency||'UZS')==='UZS');
+  const makeOpts = (selectedId, includeEmpty, emptyLabel, list) => {
     let opts = includeEmpty ? `<option value="">${emptyLabel||'— не выбрано —'}</option>` : '';
-    opts += wallets.map(w=>`<option value="${w.id}" ${w.id===selectedId?'selected':''}>${w.icon||'💰'} ${w.name}</option>`).join('');
+    opts += (list||wallets).map(w=>`<option value="${w.id}" ${w.id===selectedId?'selected':''}>${w.icon||'💰'} ${w.name}${(w.currency||'UZS')==='USD'?' ($)':''}</option>`).join('');
     return opts;
   };
 
   // Фильтр кассы
   const wf = document.getElementById('kassa-wallet-filter');
-  if(wf){ const cur=wf.value; wf.innerHTML='<option value="">Все кошельки</option>'+wallets.map(w=>`<option value="${w.id}" ${w.id===cur?'selected':''}>${w.icon||'💰'} ${w.name}</option>`).join(''); }
+  if(wf){ const cur=wf.value; wf.innerHTML='<option value="">Все кошельки</option>'+allWallets.map(w=>`<option value="${w.id}" ${w.id===cur?'selected':''}>${w.icon||'💰'} ${w.name}${(w.currency||'UZS')==='USD'?' ($)':''}</option>`).join(''); }
 
   // Обычные select-ы кошельков
   const selects = {
@@ -13647,8 +13662,9 @@ function refreshWalletSelects(){
     const el = document.getElementById(id); if(!el) return;
     const cur = el.value;
     const isEmpty = id==='mn-wallet';
-    el.innerHTML = makeOpts(cur||def, isEmpty, '— не списывать —');
-    if(cur && wallets.find(w=>w.id===cur)) el.value = cur;
+    const list = USD_OK.has(id) ? allWallets : wallets;
+    el.innerHTML = makeOpts(cur||def, isEmpty, '— не списывать —', list);
+    if(cur && list.find(w=>w.id===cur)) el.value = cur;
   });
 
   // te-wallet — расходы рейса — добавляем аванс водителя отдельно
