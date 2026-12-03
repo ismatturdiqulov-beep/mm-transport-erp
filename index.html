@@ -325,6 +325,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
     <div class="nav-item" onclick="showPage('tenants')"><span class="ico">💳</span><span>Контрагенты</span></div>
     <div class="nav-item" onclick="showPage('finance')"><span class="ico">💰</span><span>История операций</span></div>
     <div class="nav-item" onclick="showPage('reports')"><span class="ico">📊</span><span>Отчёты / Экспорт</span></div>
+    <div class="nav-item" onclick="showPage('audit')"><span class="ico">🕓</span><span>Журнал изменений</span></div>
   </div>
   <div class="sidebar-bottom">
     <div id="current-user-email" style="margin-bottom:4px;word-break:break-all;"></div>
@@ -969,6 +970,30 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
       <table class="tbl">
         <thead><tr><th>Дата</th><th>Контрагент</th><th>Тип</th><th>Категория</th><th>Описание</th><th>Начислено</th><th>Приход</th></tr></thead>
         <tbody id="finance-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ===== ЖУРНАЛ ИЗМЕНЕНИЙ (2026-12-03) ===== -->
+  <div class="page" id="page-audit">
+    <div class="page-hdr">
+      <div><h2>Журнал изменений</h2><div class="ph-sub">Кто, когда и что добавил, изменил или удалил. Записи журнала изменить или удалить нельзя.</div></div>
+      <div style="display:flex;gap:8px;"><button class="btn" onclick="renderAudit()">↻ Обновить</button></div>
+    </div>
+    <div class="filter-bar">
+      <select id="audit-table" onchange="renderAudit()"></select>
+      <select id="audit-action" onchange="renderAudit()">
+        <option value="">Все действия</option><option value="insert">Добавлено</option><option value="update">Изменено</option><option value="delete">Удалено</option>
+      </select>
+      <input type="date" id="audit-from" onchange="renderAudit()" title="С даты">
+      <input type="date" id="audit-to" onchange="renderAudit()" title="По дату">
+      <input type="text" id="audit-q" placeholder="Поиск: сумма, имя, номер…" oninput="renderAuditList()" style="min-width:200px;">
+    </div>
+    <div class="section">
+      <div id="audit-info" style="font-size:12px;color:var(--text3);margin-bottom:8px;"></div>
+      <table class="tbl">
+        <thead><tr><th style="width:130px">Когда</th><th style="width:90px">Кто</th><th style="width:120px">Раздел</th><th style="width:100px">Действие</th><th>Что</th></tr></thead>
+        <tbody id="audit-tbody"></tbody>
       </table>
     </div>
   </div>
@@ -6064,7 +6089,7 @@ function deleteDozCountry(id){ if(!confirm('Удалить страну?')) retu
 
 // ============ RENDER FUNCTIONS ============
 function renderPage(id){
-  const map={dashboard:renderDashboard,deadlines:renderDeadlines,settings:renderSettings,tir:renderTir,dozvol:renderDozvPage,documents:renderDocumentsPage,tenants:renderTenants,kassa:renderKassa,fleet:renderFleet,trips:renderTrips,people:renderPeople,transport:renderTransport,maintenance:renderMaintenance,finance:renderFinance,reports:renderReports,'driver-messages':renderDriverMessages,'owner-tasks':renderOwnerTasks};
+  const map={dashboard:renderDashboard,deadlines:renderDeadlines,settings:renderSettings,tir:renderTir,dozvol:renderDozvPage,documents:renderDocumentsPage,tenants:renderTenants,kassa:renderKassa,fleet:renderFleet,trips:renderTrips,people:renderPeople,transport:renderTransport,maintenance:renderMaintenance,finance:renderFinance,reports:renderReports,'driver-messages':renderDriverMessages,'owner-tasks':renderOwnerTasks,audit:renderAudit};
   if(map[id]) map[id]();
 }
 
@@ -13236,6 +13261,98 @@ function checkTransportMaintStatus(transportId){
   return true;
 }
 
+
+// ============ ЖУРНАЛ ИЗМЕНЕНИЙ (2026-12-03, шаг 2 апгрейда) ============
+// Записи пишет база сама (триггер mm_audit, миграция 0083) — здесь только показ.
+// Журнал не грузится при входе (может быть большим): последние 300 записей по фильтру
+// подтягиваются при открытии страницы; поиск по тексту — по уже загруженным.
+const AUDIT_TABLES = {
+  kassa:'Касса', finance:'Начисления/приходы', fleet:'Подвижной состав', kontragenty:'Контрагенты',
+  tirs:'ТИР', dozv:'Дозволы', doz_planned:'Дозволы (ожидаемые)', trips:'Рейсы', trip_legs:'Рейсы — плечи',
+  trip_expenses:'Рейсы — расходы', trip_payments:'Рейсы — оплаты', trip_surcharges:'Рейсы — доплаты/штрафы',
+  transport:'Транспорт', people:'Водители', person_docs:'Водители — документы', maintenance:'ТО и ремонты',
+  waybills:'Путёвки', poa:'Доверенности', labor:'Трудовые договоры', kassa_wallets:'Кошельки',
+  company_settings:'Настройки', companies:'Реквизиты компании',
+};
+const AUDIT_ACTIONS = { insert:['green','Добавлено'], update:['amber','Изменено'], delete:['red','Удалено'] };
+const AUDIT_FIELDS = {
+  amount:'Сумма', paid:'Оплачено', description:'Описание', desc:'Описание', date:'Дата', wallet:'Кошелёк',
+  category:'Категория', type:'Тип', name:'Имя', plate:'Госномер', num:'Номер', status:'Статус', balance:'Баланс',
+  note:'Примечание', from_name:'От кого', to_name:'Кому', kontragent_id:'Контрагент', fleet_id:'ПС',
+  person_name:'Контрагент', trip_id:'Рейс', active:'Активен', label:'Название ПС', plan:'План',
+  issued:'Выдан', transferred:'Передан', returned_office:'Возвращён в офис', received:'Получен', expires:'Срок',
+  buy_price:'Закупочная цена', initial_balance:'Начальный остаток', bank_account:'Р/с', mfo:'МФО', phone:'Телефон',
+  pinfl:'ПИНФЛ', driver_id:'Водитель', truck_id:'Тягач', trailer_id:'Прицеп', cost:'Стоимость', rate:'Ставка',
+};
+let _auditRows = [];
+function auditLabelOf(table, id, row){
+  row = row || {};
+  const byId = (arr) => (arr||[]).find(x=>x.id===id);
+  switch(table){
+    case 'kassa': { const k=byId(KASSA)||{}; const w=row.wallet||k.wallet; const a=row.amount??k.amount; const d=row.description??k.desc;
+      return [w?walletName(w):'', a!=null?fmtN(a):'', d||''].filter(Boolean).join(' · '); }
+    case 'finance': { const f=byId(FINANCE)||{}; const p=row.person_name||f.person; const a=row.amount||row.paid||f.amount||f.paid; const d=row.description??f.desc;
+      return [p, a?fmtN(a):'', d].filter(Boolean).join(' · '); }
+    case 'fleet': return row.label || (byId(FLEET)||{}).label || '';
+    case 'kontragenty': return row.name || (byId(KONTRAGENTY)||{}).name || '';
+    case 'tirs': return '№ '+(row.num || (byId(TIRS)||{}).num || '');
+    case 'dozv': { const d=byId(DOZV)||{}; return ['№ '+(row.num||d.num||''), row.country||d.country||''].filter(Boolean).join(' · '); }
+    case 'trips': return 'Рейс '+(row.trip_num || (byId(TRIPS)||{}).tripNum || '');
+    case 'transport': { const t=byId(TRANSPORT)||{}; return [row.callsign||t.callsign, row.plate||t.plate].filter(Boolean).join(' · '); }
+    case 'people': return row.name || (byId(PEOPLE)||{}).name || '';
+    case 'kassa_wallets': return row.name || (KASSA_WALLETS.find(w=>w.id===id)||{}).name || id;
+    default: return row.name || row.num || row.label || row.description || row.note || '';
+  }
+}
+function auditVal(field, v){
+  if(v===null||v===undefined||v==='') return '—';
+  if(field==='wallet') return walletName(v);
+  if(field==='kontragent_id'){ const k=KONTRAGENTY.find(x=>x.id===v); return k?k.name:v; }
+  if(field==='fleet_id'){ const f=FLEET.find(x=>x.id===v); return f?f.label:v; }
+  if(typeof v==='number') return fmtN(v);
+  if(typeof v==='boolean') return v?'да':'нет';
+  if(typeof v==='object') return JSON.stringify(v).slice(0,120);
+  const s=String(v); return /^\d{4}-\d{2}-\d{2}/.test(s)&&s.length<=10 ? fmt(s) : s.slice(0,160);
+}
+async function renderAudit(){
+  const tSel=document.getElementById('audit-table');
+  if(tSel && !tSel.options.length) tSel.innerHTML='<option value="">Все разделы</option>'+Object.entries(AUDIT_TABLES).map(([v,l])=>`<option value="${v}">${l}</option>`).join('');
+  const info=document.getElementById('audit-info'); if(info) info.textContent='Загрузка…';
+  let q=sbClient.from('mm_audit_log').select('*').order('at',{ascending:false}).limit(300);
+  const t=tSel?.value, a=document.getElementById('audit-action')?.value;
+  const from=document.getElementById('audit-from')?.value, to=document.getElementById('audit-to')?.value;
+  if(t) q=q.eq('table_name',t);
+  if(a) q=q.eq('action',a);
+  if(from) q=q.gte('at', from+'T00:00:00+05:00');
+  if(to) q=q.lte('at', to+'T23:59:59+05:00');
+  const { data, error } = await q;
+  if(error){ if(info) info.textContent='Не удалось загрузить журнал: '+error.message; return; }
+  _auditRows=data||[];
+  renderAuditList();
+}
+function renderAuditList(){
+  const tb=document.getElementById('audit-tbody'); if(!tb) return;
+  const qs=(document.getElementById('audit-q')?.value||'').trim().toLowerCase();
+  const myId=CURRENT_USER&&CURRENT_USER.id;
+  const rows=_auditRows.map(r=>{
+    const label=auditLabelOf(r.table_name, r.row_id, r.new_data||r.old_data);
+    let details='';
+    if(r.action==='update'){
+      details=Object.keys(r.new_data||{}).map(k=>`<div style="font-size:11.5px;"><b>${escapeHtml(AUDIT_FIELDS[k]||k)}:</b> <span style="color:var(--red);text-decoration:line-through;">${escapeHtml(auditVal(k,(r.old_data||{})[k]))}</span> → <span style="color:var(--green);">${escapeHtml(auditVal(k,(r.new_data||{})[k]))}</span></div>`).join('');
+    }
+    const who=!r.user_id?'система / бот':(r.user_id===myId?'вы':'другой пользователь');
+    const text=[label, AUDIT_TABLES[r.table_name], JSON.stringify(r.old_data||''), JSON.stringify(r.new_data||'')].join(' ').toLowerCase();
+    return {r, label, details, who, text};
+  }).filter(x=>!qs||x.text.includes(qs));
+  const info=document.getElementById('audit-info');
+  if(info) info.textContent=`Показано ${rows.length} из последних ${_auditRows.length} записей${_auditRows.length>=300?' (уточните фильтр, чтобы увидеть более ранние)':''}.`;
+  tb.innerHTML=rows.map(({r,label,details,who})=>{
+    const [c,l]=AUDIT_ACTIONS[r.action]||['',r.action];
+    const when=new Date(r.at).toLocaleString('ru-RU',{timeZone:'Asia/Tashkent',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
+    return `<tr><td style="font-size:12px;">${when}</td><td style="font-size:12px;">${who}</td><td style="font-size:12px;">${escapeHtml(AUDIT_TABLES[r.table_name]||r.table_name)}</td>
+      <td><span class="tag ${c}">${l}</span></td><td><div>${escapeHtml(label||'—')}</div>${details}</td></tr>`;
+  }).join('')||'<tr><td colspan="5" style="text-align:center;padding:24px;color:var(--text3)">Записей нет. Журнал ведётся с 03.12.2026 — изменения, сделанные раньше, в него не попали.</td></tr>';
+}
 
 // ============ WALLET MANAGEMENT ============
 
