@@ -4789,15 +4789,24 @@ function getTirNums(){
   return [...list.querySelectorAll('input')].map(el=>el.value.trim()).filter(Boolean);
 }
 
+// При нестандартной цене по умолчанию раньше стоял Р/С — и покупка могла списаться
+// с Р/С вместо счёта МИНТРАНС/AIRCUZ (так случилось 1 раз из 180, найдено 2026-12-03).
+// Теперь подставляем кошелёк из настроек закупочных цен; выбрать другой по-прежнему можно.
+function presetBuyWallet(selId, walletId){
+  const el=document.getElementById(selId);
+  if(el && walletId && [...el.options].some(o=>o.value===walletId)) el.value=walletId;
+}
 function toggleTirCustomPrice(checked){
   const block = document.getElementById('nt-custom-price-block');
   if(block) block.style.display = checked?'block':'none';
+  if(checked) presetBuyWallet('nt-buy-wallet', BUY_PRICES.tirWallet);
   updateTirBuyPreview();
 }
 
 function toggleDozvCustomPrice(checked){
   const block = document.getElementById('nd-custom-price-block');
   if(block) block.style.display = checked?'block':'none';
+  if(checked) presetBuyWallet('nd-buy-wallet', BUY_PRICES.dozvWallet);
 }
 
 // Партия ТИР — на практике за один заход часто получают сразу несколько книжек МДП.
