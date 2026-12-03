@@ -3412,6 +3412,7 @@ function mapTripFromDb(t, legs, expenses, payments, surcharges) {
       legIdx: p.leg_id ? legIdOrder.indexOf(p.leg_id) : 0,
       note: p.note||'', fromId: p.from_kontragent_id||'',
       currency: p.currency||'UZS', fxRate: p.fx_rate, amountOrig: p.amount_orig,
+      cancelled: !!p.cancelled, cancelReason: p.cancel_reason||'', reversesId: p.reverses_id||'',
     })),
     surcharges: surcharges.filter(s => s.trip_id === t.id).map(s => ({
       id: s.id, type: s.kind||'', cat: s.category||'',
@@ -4223,17 +4224,7 @@ async function cancelDocCharge(kind, doc, charge){
   }
   return true;
 }
-async function rollbackFinanceRows(relatedFin){
-  for(const f of relatedFin){
-    const fl=FLEET.find(x=>x.id===f.fleetId);
-    if(fl){
-      const { error:flErr } = await sbClient.from('fleet').update({ balance: fl.balance+f.amount }).eq('id', fl.id);
-      if (!flErr) fl.balance+=f.amount;
-    }
-    await sbClient.from('finance').delete().eq('id', f.id);
-    FINANCE=FINANCE.filter(x=>x.id!==f.id);
-  }
-}
+// (rollbackFinanceRows удалена 2026-12-03, шаг 3б: деньги больше не стираются — см. mm_cancel_* в миграциях 0084–0086)
 
 // PEOPLE — только физлица-водители (информационный блок, без балансов)
 let PEOPLE = ld('mm_people_v2', []);
@@ -8840,27 +8831,8 @@ async function _saveFinanceEntryEditImpl(){
 }
 const saveFinanceEntryEdit = guardDoubleSubmit('saveFinanceEntryEdit', (...a)=>_saveFinanceEntryEditImpl(...a));
 
-async function _deleteFinanceEntryImpl(id){
-  const o=FINANCE.find(x=>x.id===id); if(!o) return;
-  const linkedKassa=KASSA.some(k=>k.financeId===id);
-  if(!confirm('Удалить запись?'+(linkedKassa?' Связанная запись в кассе тоже будет удалена.':''))) return;
-  if(o.fleetId){
-    const fl=FLEET.find(x=>x.id===o.fleetId);
-    if(fl){
-      const delta = o.type==='charge' ? o.amount : -(o.paid||o.amount);
-      const { error:flErr } = await sbClient.from('fleet').update({ balance: fl.balance+delta }).eq('id', fl.id);
-      if (!flErr) fl.balance+=delta;
-    }
-  }
-  const { error } = await sbClient.from('finance').delete().eq('id', id);
-  if (error) { alert('Не удалось удалить: '+error.message); return; }
-  FINANCE=FINANCE.filter(x=>x.id!==id);
-  // Связанная запись в kassa удалится каскадом в базе (0020_kassa_finance_link.sql)
-  KASSA=KASSA.filter(k=>k.financeId!==id);
-  renderFleetHistory(); renderFleet(); renderKassa();
-  toast('Запись удалена');
-}
-const deleteFinanceEntry = guardDoubleSubmit('deleteFinanceEntry', (...a)=>_deleteFinanceEntryImpl(...a));
+// (_deleteFinanceEntryImpl/deleteFinanceEntry удалена 2026-12-03, шаг 3б: деньги больше не стираются — см. mm_cancel_* в миграциях 0084–0086)
+
 
 // ========= ИМПОРТ ИЗ EXCEL =========
 // Перенос только коренных данных: Контрагенты → Транспорт (в этом порядке — Транспорт
@@ -9346,41 +9318,7 @@ async function cancelFinanceEntry(id){
   renderKassa(); renderFleet(); if(typeof renderTenants==='function') renderTenants();
 }
 
-async function deleteKassaEntry(id){
-  const k=KASSA.find(x=>x.id===id);
-  let warn='';
-  if(k&&k.financeId) warn=' Связанная оплата у арендатора тоже будет отменена (долг вернётся).';
-  else if(k&&k.tripId&&k.cat==='payout') warn=' Выданный аванс по рейсу будет вычтен обратно.';
-  if(!confirm('Удалить запись?'+warn)) return;
-
-  if(k&&k.financeId){
-    const f=FINANCE.find(x=>x.id===k.financeId);
-    if(f&&f.fleetId){
-      const fl=FLEET.find(x=>x.id===f.fleetId);
-      if(fl){
-        const delta = f.type==='charge' ? f.amount : -(f.paid||f.amount);
-        const { error:flErr } = await sbClient.from('fleet').update({ balance: fl.balance+delta }).eq('id', fl.id);
-        if (!flErr) fl.balance+=delta;
-      }
-    }
-    // Удалится каскадом в базе (0020_kassa_finance_link.sql) вместе с записью kassa ниже —
-    // явно чистим и локальный массив, и саму запись на всякий случай (единый путь отмены).
-    await sbClient.from('finance').delete().eq('id', k.financeId);
-    FINANCE=FINANCE.filter(x=>x.id!==k.financeId);
-  }
-  if(k&&k.tripId&&k.cat==='payout'){
-    const trip=TRIPS.find(x=>x.id===k.tripId);
-    if(trip){
-      const newAdvance=Math.max(0,(trip.advancePaid||0)-k.amount);
-      const { error:tripErr } = await sbClient.from('trips').update({ advance_paid:newAdvance }).eq('id', k.tripId);
-      if (!tripErr) trip.advancePaid=newAdvance;
-    }
-  }
-
-  const { error } = await sbClient.from('kassa').delete().eq('id', id);
-  if (error) { alert('Не удалось удалить: '+error.message); return; }
-  KASSA=KASSA.filter(x=>x.id!==id); renderKassa(); renderFleet(); renderTrips();
-}
+// (deleteKassaEntry удалена 2026-12-03, шаг 3б: деньги больше не стираются — см. mm_cancel_* в миграциях 0084–0086)
 
 // WAYBILLS
 let waybillTab='hyt';
@@ -11600,13 +11538,22 @@ async function _saveTripExpenseImpl(){
     liters: cat==='fuel'?liters:0,
   };
   let expId;
+  let skipKassa=false;
   if(isEdit){
     expId=_editExpId;
     const { error } = await sbClient.from('trip_expenses').update(expFields).eq('id', expId);
     if (error) { alert('Не удалось сохранить расход: '+error.message); return; }
-    // Убираем старую запись в кассе, привязанную к этому расходу
-    await sbClient.from('kassa').delete().eq('trip_exp_id', expId);
-    KASSA=KASSA.filter(k=>k.tripExpId!==expId);
+    // Старая запись в кассе не стирается (шаг 3б-2): если деньги не менялись (кошелёк,
+    // сумма, дата) — оставляем её как есть; если менялись — отменяем сторно и ниже
+    // создаём новую.
+    const oldK=KASSA.find(k=>k.tripExpId===expId&&!k.cancelled);
+    const sameMoney=oldK&&oldK.wallet===expFields.wallet&&Math.round(oldK.amount)===Math.round(amountUzs)&&oldK.date===expFields.date;
+    if(sameMoney) skipKassa=true;
+    else if(oldK){
+      const { data:cData, error:cErr } = await sbClient.rpc('mm_cancel_kassa', { p_id:oldK.id, p_reason:'исправлен расход рейса', p_source:'trip' });
+      if (cErr) { alert('Расход сохранён, но старую запись в кассе отменить не удалось: '+cErr.message+'\nПроверьте кассу.'); return; }
+      applyCancelResult(cData, 'исправлен расход рейса');
+    }
   } else {
     const { data, error } = await sbClient.from('trip_expenses').insert({ trip_id:trip.id, source:'manual', ...expFields }).select().single();
     if (error) { alert('Не удалось сохранить расход: '+error.message); return; }
@@ -11619,8 +11566,8 @@ async function _saveTripExpenseImpl(){
   };
   const idx=trip.expenses.findIndex(e=>e.id===expId);
   if(idx>=0) trip.expenses[idx]=exp; else trip.expenses.push(exp);
-  // В кассу (только если не из аванса водителя)
-  if(exp.wallet!=='driver'){
+  // В кассу (только если не из аванса водителя и если деньги изменились)
+  if(exp.wallet!=='driver'&&!skipKassa){
     const desc=`Рейс ${(trip.legs||[{from:'?',to:'?'}])[0].from}→${(trip.legs||[{from:'?',to:'?'}])[0].to}: ${exp.desc||TRIP_EXP_CATS[cat]||cat}`;
     const kassaRecord = { company_id:CURRENT_PROFILE.company_id, wallet:exp.wallet, type:'expense', date:exp.date,
       category:'trip_exp', trip_id:trip.id, trip_exp_id:expId, description:desc, amount:amountUzs };
@@ -11812,7 +11759,7 @@ async function _saveTripPaymentImpl(){
   trip.payments.push({id:data.id,amount,date,wallet,legIdx,note,fromId,currency,fxRate,amountOrig});
   const legRoute=leg?`${leg.from}→${leg.to}`:(trip.legs||[{}])[0].from+'→'+(trip.legs||[{}])[0].to;
   const currNote=currency!=='UZS'?` (${amountOrig} ${currency})`:'';
-  const kassaRecord = { company_id:CURRENT_PROFILE.company_id, wallet, type:'trip_payment', date, category:'trip_payment',
+  const kassaRecord = { company_id:CURRENT_PROFILE.company_id, wallet, type:'trip_payment', date, category:'trip_payment', trip_payment_id:data.id,
     from_name:fromName, trip_id:trip.id, description:`Оплата рейса ${legRoute}${currNote}${note?' ('+note+')':''}`, amount };
   const { data:kData, error:kErr } = await sbClient.from('kassa').insert(kassaRecord).select().single();
   if (!kErr) KASSA.push(mapKassaFromDb(kData));
@@ -12173,12 +12120,17 @@ function openTripDetail(tripId){
   </tr>`).join('');
 
   const walletLabel={cash:'💵 Нал.',card:'💳 Карта',bank:'🏦 Р/С'};
-  const payRows=payments.map(p=>`<tr>
+  // Отмена оплаты клиента (шаг 3б-2): отменённая — серая с причиной, встречная «↩» с минусом
+  const payAction=p=>p.cancelled?`<span class="tag gray" title="${escapeHtml(p.cancelReason||'')}">отменена</span>`
+    :p.reversesId?'<span class="tag gray">↩ отмена</span>'
+    :`<button class="btn xs" title="Отменить оплату (с причиной). Запись останется в истории." onclick="cancelTripPayment('${trip.id}','${p.id}')">Отменить</button>`;
+  const payRows=payments.map(p=>`<tr${p.cancelled?' style="opacity:.5"':''}>
     <td>${fmt(p.date)}</td>
     <td>${legs[p.legIdx]?'Плечо '+(p.legIdx+1):'—'}</td>
     <td>${walletLabel[p.wallet]||p.wallet}</td>
-    <td>${p.note||'—'}</td>
-    <td style="text-align:right;font-family:var(--mono);color:var(--green);font-weight:600">${fmtN(p.amount)}${p.currency&&p.currency!=='UZS'?`<div style="font-weight:400;color:var(--text3);font-size:11px;">${p.amountOrig} ${p.currency}</div>`:''}</td>
+    <td>${p.note||'—'}${p.cancelled?`<div style="font-size:11px;color:var(--red);">отменена: ${escapeHtml(p.cancelReason||'')}</div>`:''}</td>
+    <td style="text-align:right;font-family:var(--mono);color:${p.amount<0?'var(--red)':'var(--green)'};font-weight:600">${fmtN(p.amount)}${p.currency&&p.currency!=='UZS'?`<div style="font-weight:400;color:var(--text3);font-size:11px;">${p.amountOrig} ${p.currency}</div>`:''}</td>
+    <td style="white-space:nowrap;">${payAction(p)}</td>
   </tr>`).join('');
 
   const surcharges=trip.surcharges||[];
@@ -12261,7 +12213,7 @@ function openTripDetail(tripId){
     <div style="font-weight:600;font-size:13px;margin-bottom:8px;margin-top:12px;">💸 Расходы</div>
     ${expenses.length?`<div style="overflow-x:auto;"><table class="tbl" style="font-size:12px;"><thead><tr><th>Дата</th><th>Кат.</th><th>Страна</th><th>Описание</th><th style="text-align:right">Сумма</th><th></th></tr></thead><tbody>${expRows}</tbody><tfoot><tr style="font-weight:600;background:var(--surface2)"><td colspan="4">ИТОГО</td><td style="text-align:right;font-family:var(--mono);color:var(--red)">${fmtN(totalExp)}</td><td></td></tr></tfoot></table></div>`:'<div style="color:var(--text3);font-size:13px;margin-bottom:8px;">Нет расходов</div>'}
     ${payments.length?`<div style="font-weight:600;font-size:13px;margin-bottom:8px;margin-top:12px;">💰 Оплаты получены</div>
-    <div style="overflow-x:auto;"><table class="tbl" style="font-size:12px;"><thead><tr><th>Дата</th><th>Плечо</th><th>Кошелёк</th><th>Примечание</th><th style="text-align:right">Сумма</th></tr></thead><tbody>${payRows}</tbody></table></div>`:''}
+    <div style="overflow-x:auto;"><table class="tbl" style="font-size:12px;"><thead><tr><th>Дата</th><th>Плечо</th><th>Кошелёк</th><th>Примечание</th><th style="text-align:right">Сумма</th><th></th></tr></thead><tbody>${payRows}</tbody></table></div>`:''}
     <div style="font-weight:600;font-size:13px;margin-bottom:8px;margin-top:12px;">⚠️ Штрафы / доплаты</div>
     ${surcharges.length?`<div style="overflow-x:auto;"><table class="tbl" style="font-size:12px;"><thead><tr><th>Дата</th><th>Плечо</th><th>Категория</th><th>Примечание</th><th style="text-align:right">Сумма</th><th></th></tr></thead><tbody>${surchRows}</tbody></table></div>`:'<div style="color:var(--text3);font-size:13px;margin-bottom:8px;">Нет штрафов и доплат</div>'}`;
 
@@ -12280,15 +12232,24 @@ function openTripDetail(tripId){
   openModal('modal-trip-detail');
 }
 
+// Шаг 3б-2: строка расхода удаляется из рейса, а её деньги в кассе не стираются, а
+// отменяются сторно (mm_delete_trip_expense — одной операцией).
 async function deleteTripExpense(tripId,expId){
-  if(!confirm('Удалить расход?'))return;
   const trip=TRIPS.find(t=>t.id===tripId);if(!trip)return;
-  const { error } = await sbClient.from('trip_expenses').delete().eq('id', expId);
+  const k=KASSA.find(x=>x.tripExpId===expId&&!x.cancelled);
+  let reason='удалён расход рейса';
+  if(k){
+    const r=prompt(`Удалить расход?\nОн оплачен из кассы (${walletName(k.wallet)} · ${fmtN(k.amount)}) — запись кассы не сотрётся, а будет отменена, деньги вернутся в кошелёк.\n\nПричина (обязательно):`);
+    if(r===null) return;
+    if(!r.trim()){ alert('Без причины удалить нельзя'); return; }
+    reason=r.trim();
+  } else if(!confirm('Удалить расход?')) return;
+  const { data, error } = await sbClient.rpc('mm_delete_trip_expense', { p_id:expId, p_reason:reason });
   if (error) { alert('Не удалось удалить расход: '+error.message); return; }
-  await sbClient.from('kassa').delete().eq('trip_exp_id', expId);
   trip.expenses=(trip.expenses||[]).filter(e=>e.id!==expId);
-  KASSA=KASSA.filter(k=>k.tripExpId!==expId);
-  openTripDetail(tripId);renderTrips();toast('Расход удалён');
+  applyCancelResult(data, reason);
+  KASSA.forEach(x=>{ if(x.tripExpId===expId) x.tripExpId=''; });
+  openTripDetail(tripId);renderTrips();renderKassa();toast('Расход удалён');
 }
 
 // --- ШТРАФЫ / ДОПЛАТЫ ---
@@ -12699,34 +12660,46 @@ function printTripReportShort(tripId){
   win.document.close();
 }
 
-async function deleteTrip(tripId){
-  if(!confirm('Удалить рейс? Плечи, расходы, оплаты и штрафы этого рейса удалятся вместе с ним.'))return;
-  const trip=TRIPS.find(t=>t.id===tripId);
-  if(trip&&trip.status!=='done'){
-    // Полный откат — как cancelTirTransfer/cancelDozTransfer: возвращаем ТИР/Дозвол в
-    // "Свободен" И отменяем начисление арендатору за них. Раньше (до аудита 2026-07-16)
-    // документ возвращался в "Свободен", а деньги с баланса ПС и запись в "Финансах" — нет.
-    for(const id of (trip.tirIds||[])){
-      const t=TIRS.find(x=>x.id===id);
-      if(t){
-        const relatedFin=FINANCE.filter(f=>f.cat==='tir'&&f.desc&&f.desc.includes(`ТИР ${t.num} (`)&&f.type==='charge');
-        await rollbackFinanceRows(relatedFin);
-        await sbClient.from('tirs').update({ person_name:'', plate:'', fleet_id:null, transferred:null, returned_office:null, used:null, comp:0, trip_id:null }).eq('id', id);
-        t.person='';t.plate='';t.fleetId='';t.transferred='';t.returnedOffice='';t.used=null;t.comp=0;t.tripId='';
-      }
-    }
-    for(const id of (trip.dozvIds||[])){
-      const d=DOZV.find(x=>x.id===id);
-      if(d){
-        const relatedFin=FINANCE.filter(f=>f.cat==='dozv'&&f.desc&&f.desc.includes(`Дозвол ${d.num} (`)&&f.type==='charge');
-        await rollbackFinanceRows(relatedFin);
-        await sbClient.from('dozv').update({ person_name:'', plate:'', fleet_id:null, issued:null, returned_office:null, used:null, comp:0, trip_id:null }).eq('id', id);
-        d.person='';d.plate='';d.fleetId='';d.issued='';d.returnedOffice='';d.used=null;d.comp=0;d.tripId='';
-      }
-    }
+// Отмена оплаты клиента по рейсу (шаг 3б-2): встречная оплата с минусом в рейсе (видна в
+// акте клиента), запись кассы — сторно. Всё в базе — mm_cancel_trip_payment одной операцией.
+async function cancelTripPayment(tripId, payId){
+  const trip=TRIPS.find(t=>t.id===tripId); if(!trip) return;
+  const p=(trip.payments||[]).find(x=>x.id===payId); if(!p) return;
+  const reason=prompt(`Отменить оплату клиента?\n${fmt(p.date)} · ${fmtN(p.amount)} сум${p.note?' · '+p.note:''}\nВ рейсе появится встречная строка с минусом, долг клиента вернётся; запись в кассе будет отменена.\n\nПричина (обязательно):`);
+  if(reason===null) return;
+  if(!reason.trim()){ alert('Без причины отменить нельзя'); return; }
+  const { data, error } = await sbClient.rpc('mm_cancel_trip_payment', { p_id:payId, p_reason:reason.trim() });
+  if(error){ alert('Не удалось отменить оплату: '+error.message); return; }
+  for(const r of data.trip_payments||[]){
+    const m={ id:r.id, amount:Number(r.amount)||0, date:r.date||'', wallet:r.method||'', legIdx:p.legIdx,
+      note:r.note||'', fromId:r.from_kontragent_id||'', currency:r.currency||'UZS', fxRate:r.fx_rate, amountOrig:r.amount_orig,
+      cancelled:!!r.cancelled, cancelReason:r.cancel_reason||'', reversesId:r.reverses_id||'' };
+    const i=trip.payments.findIndex(x=>x.id===m.id);
+    if(i>=0) trip.payments[i]=m; else trip.payments.push(m);
   }
+  applyCancelResult(data, reason.trim());
+  if(ownerNotifyEnabled('kassa')) notifyOwner(`↩ Отменена оплата по рейсу: ${fmtN(p.amount)} сум.\nПричина: ${reason.trim()}`);
+  openTripDetail(tripId); renderTrips(); renderKassa(); toast('Оплата отменена');
+}
+
+// Удаление рейса (шаг 3б-2): если в рейсе есть деньги — запрещено, сначала их нужно
+// отменить (тогда история не теряется). Пустой рейс, созданный по ошибке, удаляется как раньше.
+async function deleteTrip(tripId){
+  const trip=TRIPS.find(t=>t.id===tripId); if(!trip) return;
+  const blockers=[];
+  const liveKassa=KASSA.filter(k=>k.tripId===tripId&&!k.cancelled&&k.cat!=='reversal');
+  if(liveKassa.length) blockers.push(`записи в кассе по этому рейсу (${liveKassa.length}): оплаты клиента, расходы из кассы, аванс, зарплата — отмените их`);
+  const paidNet=(trip.payments||[]).reduce((s,p)=>s+(Number(p.amount)||0),0);
+  if(Math.round(paidNet)!==0) blockers.push(`оплаты клиента на ${fmtN(paidNet)} сум — отмените их в карточке рейса`);
+  if((trip.tirIds||[]).length||(trip.dozvIds||[]).length) blockers.push('к рейсу привязаны ТИР/дозволы — откатите их передачу в разделе ТИР/Дозволы');
+  if(blockers.length){
+    alert('Рейс нельзя удалить — в нём есть деньги или документы:\n\n• '+blockers.join('\n• ')+'\n\nТак история денег не потеряется. Когда всё отменено, пустой рейс можно удалить.');
+    return;
+  }
+  if(!confirm('Удалить рейс? Плечи, расходы без оплаты из кассы и штрафы этого рейса удалятся вместе с ним.'))return;
   const { error } = await sbClient.from('trips').delete().eq('id', tripId);
   if (error) { alert('Не удалось удалить рейс: '+error.message); return; }
+  KASSA.forEach(k=>{ if(k.tripId===tripId) k.tripId=''; });
   TRIPS=TRIPS.filter(t=>t.id!==tripId);renderTrips();toast('Рейс удалён');
 }
 
@@ -13289,15 +13262,27 @@ async function completeMaint(id){
   renderMaintenance();toast('ТО завершено');
 }
 
+// Шаг 3б-2 (2026-12-03): запись ТО удаляется, а её оплата в кассе не стирается, а
+// отменяется сторно (mm_delete_maintenance — одной операцией).
 async function deleteMaint(id){
-  const linkedKassa=KASSA.some(k=>k.maintenanceId===id);
-  if(!confirm('Удалить запись ТО?'+(linkedKassa?' Связанный расход в кассе тоже будет удалён.':'')))return;
-  const { error } = await sbClient.from('maintenance').delete().eq('id', id);
+  const linkedKassa=KASSA.find(k=>k.maintenanceId===id&&!k.cancelled);
+  if(!linkedKassa){
+    if(!confirm('Удалить запись ТО?'))return;
+    const { error } = await sbClient.from('maintenance').delete().eq('id', id);
+    if (error) { alert('Не удалось удалить запись: '+error.message); return; }
+    MAINTENANCE=MAINTENANCE.filter(m=>m.id!==id);
+    renderMaintenance();toast('Запись удалена');
+    return;
+  }
+  const reason=prompt(`Удалить запись ТО?\nЕё оплата в кассе (${walletName(linkedKassa.wallet)} · ${fmtN(linkedKassa.amount)}) не сотрётся, а будет отменена — деньги вернутся в кошелёк, запись останется в истории кассы.\n\nПричина (обязательно):`);
+  if(reason===null) return;
+  if(!reason.trim()){ alert('Без причины удалить нельзя'); return; }
+  const { data, error } = await sbClient.rpc('mm_delete_maintenance', { p_id:id, p_reason:reason.trim() });
   if (error) { alert('Не удалось удалить запись: '+error.message); return; }
   MAINTENANCE=MAINTENANCE.filter(m=>m.id!==id);
-  // Связанная запись в kassa удаляется в базе каскадом (см. 0019_kassa_maintenance_link.sql) — здесь просто убираем её из локального списка.
-  KASSA=KASSA.filter(k=>k.maintenanceId!==id);
-  renderMaintenance();renderKassa();toast('Запись удалена');
+  applyCancelResult(data, reason.trim());
+  KASSA.forEach(k=>{ if(k.maintenanceId===id) k.maintenanceId=''; });
+  renderMaintenance();renderKassa();toast('Запись ТО удалена, оплата в кассе отменена');
 }
 
 // --- ОБНОВИТЬ ПРОБЕГ ---
