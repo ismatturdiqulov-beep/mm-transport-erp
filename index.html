@@ -1041,6 +1041,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         <button class="btn" onclick="openWalletSettings()">⚙️ Кошельки</button>
       </div>
     </div>
+    <div id="kassa-fixed" style="margin-bottom:12px;"></div>
     <div id="kassa-wallets" style="display:flex;gap:12px;flex-wrap:nowrap;margin-bottom:20px;"></div>
     <div class="filter-bar">
       <select id="kassa-wallet-filter" onchange="renderKassa()">
@@ -2343,7 +2344,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
     <div class="modal-body">
       <div class="form-grid-2">
         <div class="form-row"><label>Кошелёк *</label>
-          <select id="exp-wallet" onchange="fillExpenseSources()">
+          <select id="exp-wallet" onchange="fillExpenseSources();toggleExpExtra()">
             <option value="cash">💵 Наличные</option>
             <option value="card">💳 Картага</option>
             <option value="bank">🏦 Расчётный счёт</option>
@@ -2368,6 +2369,9 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
       <div class="form-row"><label>Из какого прихода (пачка) <span style="font-weight:400;color:var(--text3);">— необязательно, чтобы потом помнить, на что ушли деньги</span></label>
         <select id="exp-source"><option value="">— не указано —</option></select>
       </div>
+      <div class="form-row" id="exp-fee-row" style="display:none;"><label>Комиссия банка</label>
+        <select id="exp-fee"><option value="order">Платёжка: 0,1% + 1 120</option><option value="card">Пополнение корп. карты: 0,5%</option><option value="none">Без комиссии (списано банком)</option></select></div>
+      <div class="form-row" id="exp-rate-row" style="display:none;"><label>Курс $ для деления по долям</label><input type="text" inputmode="numeric" class="fmt-money" id="exp-rate"></div>
       <div class="form-row" id="exp-project-row" style="display:none;"><label>Проект *</label>
         <input type="text" id="exp-project" list="exp-project-list" placeholder="Название проекта"><datalist id="exp-project-list"></datalist>
       </div>
@@ -3099,6 +3103,20 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- УПРАВЛЕНИЕ КОШЕЛЬКАМИ -->
+<div class="overlay" id="modal-fixed-pay">
+  <div class="modal">
+    <div class="modal-head"><h3 id="fixed-pay-title">Оплата</h3><span class="modal-close" onclick="closeModal('modal-fixed-pay')">×</span></div>
+    <div class="modal-body" id="fixed-pay-body"></div>
+    <div class="modal-foot"><button class="btn" onclick="closeModal('modal-fixed-pay')">Отмена</button><button class="btn primary" onclick="saveFixedPay()">Записать оплату</button></div>
+  </div>
+</div>
+<div class="overlay" id="modal-fixed-settings">
+  <div class="modal" style="max-width:860px;">
+    <div class="modal-head"><h3>📅 Постоянные расходы — шаблоны</h3><span class="modal-close" onclick="closeModal('modal-fixed-settings')">×</span></div>
+    <div class="modal-body" id="fixed-settings-body"></div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-fixed-settings')">Закрыть</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-share-assign">
   <div class="modal">
     <div class="modal-head"><h3>Чьи деньги</h3><span class="modal-close" onclick="closeModal('modal-share-assign')">×</span></div>
@@ -3426,7 +3444,7 @@ function mapKassaFromDb(r) {
     id: r.id, wallet: r.wallet, type: r.type, date: r.date||'', cat: r.category||'',
     from: r.from_name||'', to: r.to_name||'', desc: r.description||'', amount: Number(r.amount)||0,
     tripId: r.trip_id||'', tripExpId: r.trip_exp_id||'', maintenanceId: r.maintenance_id||'',
-    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'', sourceId: r.source_id||'',
+    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'', sourceId: r.source_id||'', fixedRef: r.fixed_ref||'',
     cancelled: !!r.cancelled, cancelReason: r.cancel_reason||'', cancelledAt: r.cancelled_at||'',
     reversesId: r.reverses_id||'', pairId: r.pair_id||'',
   };
@@ -3602,6 +3620,7 @@ async function loadAllData() {
     if (cs.doz_registries) DOZ_REGISTRIES = cs.doz_registries;
     if (cs.owner_notify_settings) OWNER_NOTIFY_SETTINGS = {...OWNER_NOTIFY_SETTINGS, ...cs.owner_notify_settings};
     if (Array.isArray(cs.expense_cats)) EXPENSE_CATS = cs.expense_cats;
+    if (Array.isArray(cs.fixed_costs)) FIXED_COSTS = cs.fixed_costs;
     if (cs.shares && Object.keys(cs.shares).length) SHARES = cs.shares;
     if (cs.dozv_historical != null) DOZV_HISTORICAL = cs.dozv_historical;
   }
@@ -4417,6 +4436,7 @@ let FX_RATES = ld('mm_fx_rates', {USD:12700,EUR:13800,RUB:140,TRY:370,KZT:28});
 let OWNER_NOTIFY_SETTINGS = {tirDozv:true, kontragentCharges:true, kassa:true, deadlines:true};
 // Свои категории расходов Исмата (шаг 5б, 0088): [{id,name,icon,shared,project,hidden}]
 let EXPENSE_CATS = [];
+let FIXED_COSTS = []; // шаблоны постоянных расходов (0093)
 // Доли собственников на Р/С (шаг 6, 0090)
 let SHARES = {};      // {start, locked, wallets:['bank'], pcts:[{from, p:{owner_id:%}}]}
 let OWNERS = [];      // [{id, name, kontragentId, isMain}]
@@ -4501,7 +4521,7 @@ async function saveCompanySettings(){
     tir_types: TIR_TYPES, doz_prices: DOZ_PRICES, doz_countries: DOZ_COUNTRIES,
     fx_rates: FX_RATES, trip_counter: TRIP_COUNTER, waybill_settings: WAYBILL_SETTINGS,
     buy_prices: BUY_PRICES, asmaf_registries: ASMAF_REGISTRIES, doz_registries: DOZ_REGISTRIES,
-    owner_notify_settings: OWNER_NOTIFY_SETTINGS, dozv_historical: DOZV_HISTORICAL, expense_cats: EXPENSE_CATS, shares: SHARES,
+    owner_notify_settings: OWNER_NOTIFY_SETTINGS, dozv_historical: DOZV_HISTORICAL, expense_cats: EXPENSE_CATS, shares: SHARES, fixed_costs: FIXED_COSTS,
     updated_at: new Date().toISOString(),
   };
   const { error } = await sbClient.from('company_settings').upsert(record);
@@ -4657,7 +4677,7 @@ function resetModalTextFields(modalId){
 function populateModal(id) {
   const modalsToReset=['modal-add-kontragent','modal-add-transport','modal-add-fleet','modal-new-dozv','modal-new-tir','modal-add-expense'];
   if(modalsToReset.includes(id)) resetModalTextFields(id);
-  if(id==='modal-add-expense'){ fillExpenseCats(); fillExpenseSources(); }
+  if(id==='modal-add-expense'){ fillExpenseCats(); fillExpenseSources(); const er=document.getElementById('exp-rate'); if(er) er.value=''; toggleExpExtra(); }
 
   // Default dates
   ['nt-rec','nt-exp','tt-date','td-date','rt-office-date','ra-date','ro-date','rc-date','rm-date','ch-date','pay-date','vac-start','vac-end','wb-date','lb-date','poa-date','poa-exp','poa-hired','nd-rec','nd-exp','exp-date','kop-date','ak-date','kt-date']
@@ -9396,6 +9416,15 @@ function ownerByTruck(transportId){
 function shareSuggest(k){
   const signed=kSigned(k), main=mainOwner();
   const one=(o,why,sure)=>o?{parts:[{owner_id:o.id, amount:signed}], why, sure}:null;
+  // 0) комиссия банка — тому же, чей платёж (пропорционально его разметке)
+  if(k.cat==='bank_fee'&&k.pairId){
+    const main=KASSA.find(x=>x.pairId===k.pairId&&x.id!==k.id&&x.cat!=='bank_fee'&&!x.cancelled);
+    const al=main?SHARE_ALLOC.filter(a=>a.kassaId===main.id&&a.kind==='kassa'):[];
+    if(main&&al.length){ const ms=kSigned(main); let rest=signed;
+      const parts=al.map((a,i)=>{ const v=i===al.length-1?rest:Math.round(signed*a.amount/ms); rest-=v; return {owner_id:a.ownerId, amount:v}; }).filter(p=>p.amount);
+      return {parts, why:'комиссия за платёж — как платёж', sure:true}; }
+    return null;
+  }
   const text=[k.desc,k.to,k.from].join(' ');
   // 1) пополнение корпоративной карты — по таблице карт
   const cards=SHARES.cards||{};
@@ -9436,7 +9465,7 @@ async function acceptShareSuggestion(kid){
   const k=KASSA.find(x=>x.id===kid); const s=k&&shareSuggest(k); if(!s) return;
   const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:kid, p_parts:s.parts });
   if(error){ alert('Не удалось: '+error.message); return; }
-  applyAllocResult(kid, data); renderShares(); toast('Принято: '+s.why);
+  applyAllocResult(kid, data); await autoAssignFee(kid); renderShares(); toast('Принято: '+s.why);
 }
 async function acceptAllSureSuggestions(){
   const list=unassignedOps().filter(k=>Math.abs(allocSum(k.id))<0.5).map(k=>({k, s:shareSuggest(k)})).filter(x=>x.s&&x.s.sure);
@@ -9445,7 +9474,7 @@ async function acceptAllSureSuggestions(){
   let ok=0;
   for(const {k,s} of list){
     const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:k.id, p_parts:s.parts });
-    if(!error){ applyAllocResult(k.id, data); ok++; }
+    if(!error){ applyAllocResult(k.id, data); await autoAssignFee(k.id); ok++; }
   }
   renderShares(); toast(`Принято: ${ok} из ${list.length}`);
 }
@@ -9463,6 +9492,175 @@ function renderShareHistory(){
 function applyAllocResult(kid, rows){
   SHARE_ALLOC=SHARE_ALLOC.filter(a=>!(a.kassaId===kid&&a.kind==='kassa')).concat((rows||[]).map(mapShareAlloc));
 }
+// ---- Комиссия банка и курс в форме расхода (шаг 6д) ----
+function bankFeeAmount(kind, amount){
+  const f=(SHARES&&SHARES.bankFees)||{orderPct:0.1,orderFix:1120,cardPct:0.5};
+  if(kind==='order') return Math.round(amount*f.orderPct/100)+Number(f.orderFix||0);
+  if(kind==='card') return Math.round(amount*f.cardPct/100);
+  return 0;
+}
+function toggleExpExtra(){
+  const w=(document.getElementById('exp-wallet')||{}).value;
+  const cat=(EXPENSE_CATS||[]).find(c=>c.id===(document.getElementById('exp-cat')||{}).value);
+  const feeRow=document.getElementById('exp-fee-row'); if(feeRow) feeRow.style.display=shareWallets().includes(w)?'block':'none';
+  const rateRow=document.getElementById('exp-rate-row');
+  if(rateRow){ const need=walletCur(w)==='USD'&&cat&&cat.shared; rateRow.style.display=need?'block':'none';
+    const el=document.getElementById('exp-rate'); if(need&&el&&!el.value) el.value=formatNumberSpaces(String(FX_RATES.USD||'')); }
+}
+// Комиссия идёт тому же, чей платёж: если платёж уже размечен — разметить и её так же.
+async function autoAssignFee(kid){
+  const k=KASSA.find(x=>x.id===kid); if(!k||!k.pairId) return;
+  for(const fee of KASSA.filter(x=>x.pairId===k.pairId&&x.cat==='bank_fee'&&!x.cancelled&&Math.abs(allocSum(x.id))<0.5)){
+    const s=shareSuggest(fee); if(!s) continue;
+    const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:fee.id, p_parts:s.parts });
+    if(!error) applyAllocResult(fee.id, data);
+  }
+}
+// Разделить операцию Р/С по процентам на её дату (общий расход с Р/С)
+function pctParts(signed, date){
+  const pc=currentPcts(date); if(!pc) return null;
+  let rest=signed;
+  return OWNERS.map((o,i)=>{ const a=i===OWNERS.length-1?rest:Math.round(signed*(pc.p[o.id]||0)/100); rest-=a; return {owner_id:o.id, amount:a}; }).filter(p=>p.amount);
+}
+
+// ---- Постоянные расходы (шаг 6д, 0093) ----
+// Шаблоны ежемесячных расходов. Оплата — только по кнопке (сумма может поменяться).
+// Все записи одной оплаты (перечисление + комиссия + наличные) связаны pair_id:
+// отмена любой из них отменяет всю оплату. Доли делятся автоматически.
+function fixedMonth(){ return todayStr.slice(0,7); }
+function fixedPaid(fc, month){ return KASSA.filter(k=>k.fixedRef===fc.id+':'+(month||fixedMonth())&&!k.cancelled&&k.cat!=='bank_fee'); }
+function fixedWallet(code){
+  if(code==='usd') return (KASSA_WALLETS.find(w=>w.active!==false&&(w.currency||'UZS')==='USD')||{}).id||'';
+  return code||'cash';
+}
+function renderFixedCosts(){
+  const el=document.getElementById('kassa-fixed'); if(!el) return;
+  if(!FIXED_COSTS.length){ el.innerHTML=''; return; }
+  const m=fixedMonth(), day=Number(todayStr.slice(8,10));
+  const monthName=new Date(m+'-01').toLocaleDateString('ru-RU',{month:'long',year:'numeric'});
+  el.innerHTML=`<div class="section" style="padding:12px 14px;"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+    <b>📅 Постоянные расходы — ${monthName}</b><button class="btn xs" onclick="openFixedSettings()">⚙️ Шаблоны</button></div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;">${FIXED_COSTS.map(fc=>{
+      const paid=fixedPaid(fc,m);
+      const sum=paid.reduce((s,k)=>s+k.amount,0);
+      const late=!paid.length&&day>=fc.day;
+      return `<div style="border:1px solid ${paid.length?'var(--green)':late?'var(--amber)':'var(--border)'};border-radius:var(--radius);padding:8px 10px;min-width:180px;">
+        <div style="font-size:12.5px;font-weight:600;">${paid.length?'✅':late?'⏳':'🗓'} ${escapeHtml(fc.name)}</div>
+        <div style="font-size:11.5px;color:var(--text3);">${fmtN(fc.amount)} ${fc.currency==='USD'?'$':'сум'} · до ${fc.day}-го</div>
+        ${paid.length?`<div style="font-size:11.5px;color:var(--green);">оплачено ${paid.map(k=>fmtW(k.amount,k.wallet)).join(' + ')}</div>`
+          :`<button class="btn xs primary" style="margin-top:4px;" onclick="openFixedPay('${fc.id}')">Оплатить</button>`}
+      </div>`;}).join('')}</div></div>`;
+}
+let _fixedId=null;
+function openFixedPay(id){
+  const fc=FIXED_COSTS.find(x=>x.id===id); if(!fc) return; _fixedId=id;
+  const usd=fc.currency==='USD';
+  const w=fixedWallet(fc.wallet);
+  const wOpts=sel=>KASSA_WALLETS.filter(x=>x.active!==false).map(x=>`<option value="${x.id}"${x.id===sel?' selected':''}>${x.icon||'💰'} ${escapeHtml(x.name)}${(x.currency||'UZS')==='USD'?' ($)':''}</option>`).join('');
+  document.getElementById('fixed-pay-title').textContent='📅 '+fc.name+' — '+new Date(fixedMonth()+'-01').toLocaleDateString('ru-RU',{month:'long',year:'numeric'});
+  document.getElementById('fixed-pay-body').innerHTML=`
+    <div class="form-grid-2">
+      <div class="form-row"><label>Сумма по шаблону</label><input type="text" class="fmt-money" id="fp-total" value="${formatNumberSpaces(String(fc.amount))}" oninput="fixedPayCalc()"> <span style="font-size:11px;">${usd?'$':'сум'}</span></div>
+      <div class="form-row"><label>Дата</label><input type="date" id="fp-date" value="${todayStr}"></div>
+      ${usd?`<div class="form-row"><label>Курс $ (для пересчёта и долей)</label><input type="text" class="fmt-money" id="fp-rate" value="${formatNumberSpaces(String(FX_RATES.USD||''))}" oninput="fixedPayCalc()"></div>`:''}
+    </div>
+    <div class="form-row"><label>Перечислением с Р/С, сум (0 — не платим с Р/С)</label><input type="text" class="fmt-money" id="fp-bank" value="${formatNumberSpaces(String(fc.bankPart||0))}" oninput="fixedPayCalc()"></div>
+    <div class="form-row" id="fp-fee-row"><label>Комиссия банка за перечисление</label><select id="fp-fee" onchange="fixedPayCalc()"><option value="order"${fc.bankFee==='order'?' selected':''}>Платёжка: 0,1% + 1 120</option><option value="none"${fc.bankFee!=='order'?' selected':''}>Без комиссии (списано банком)</option></select></div>
+    <div class="form-row"><label>Остальное — из кошелька</label><select id="fp-wallet" onchange="fixedPayCalc()">${wOpts(w)}</select></div>
+    <div class="info-box" id="fp-calc"></div>`;
+  fixedPayCalc();
+  document.getElementById('modal-fixed-pay').classList.add('open');
+}
+function fixedPayValues(){
+  const fc=FIXED_COSTS.find(x=>x.id===_fixedId);
+  const usd=fc.currency==='USD', total=numVal('fp-total'), rate=usd?numVal('fp-rate'):1;
+  const bank=numVal('fp-bank'), w=document.getElementById('fp-wallet').value, wUsd=walletCur(w)==='USD';
+  const totalUzs=usd?total*rate:total;
+  const restUzs=totalUzs-bank;
+  const rest=wUsd?(usd?Math.round((restUzs/rate)*100)/100:Math.round(restUzs/(FX_RATES.USD||1)*100)/100):Math.round(restUzs);
+  const fee=bank>0?bankFeeAmount(document.getElementById('fp-fee').value, bank):0;
+  return {fc, usd, total, rate, bank, w, wUsd, totalUzs, rest, fee};
+}
+function fixedPayCalc(){
+  const v=fixedPayValues(); const el=document.getElementById('fp-calc'); if(!el) return;
+  document.getElementById('fp-fee-row').style.display=v.bank>0?'block':'none';
+  if(v.usd&&!(v.rate>0)){ el.innerHTML='Укажите курс $'; return; }
+  el.innerHTML=(v.usd?`${fmtN(v.total)} $ × ${fmtN(v.rate)} = <b>${fmtN(v.totalUzs)}</b> сум<br>`:'')+
+    (v.bank>0?`Р/С: ${fmtN(v.bank)} сум${v.fee?` + комиссия ${fmtN(v.fee)}`:''}<br>`:'')+
+    (v.rest>0?`${escapeHtml(walletName(v.w))}: <b>${fmtW(v.rest,v.w)}</b>`:v.rest<0?'<span style="color:var(--red)">Перечисление больше всей суммы</span>':'')+
+    `<div style="font-size:11px;color:var(--text3);margin-top:4px;">Делится между собственниками по процентам (с даты старта долей).</div>`;
+}
+async function _saveFixedPayImpl(){
+  const v=fixedPayValues(); const fc=v.fc;
+  if(v.usd&&!(v.rate>0)){ alert('Укажите курс $'); return; }
+  if(v.rest<0){ alert('Перечисление больше всей суммы'); return; }
+  const date=document.getElementById('fp-date').value||todayStr, ref=fc.id+':'+date.slice(0,7);
+  if(KASSA.some(k=>k.fixedRef===ref&&!k.cancelled)&&!confirm('За этот месяц уже есть оплата. Записать ещё одну?')) return;
+  const pairId=crypto.randomUUID(), mName=new Date(date.slice(0,7)+'-01').toLocaleDateString('ru-RU',{month:'long',year:'numeric'});
+  const base={company_id:CURRENT_PROFILE.company_id, type:'expense', date, category:fc.cat, fixed_ref:ref, pair_id:pairId};
+  const rows=[];
+  if(v.bank>0){
+    rows.push({...base, wallet:'bank', amount:v.bank, description:`${fc.name} за ${mName} (перечисление)`});
+    if(v.fee>0) rows.push({...base, wallet:'bank', amount:v.fee, category:'bank_fee', description:`Комиссия банка: ${fc.name} за ${mName}`});
+  }
+  if(v.rest>0) rows.push({...base, wallet:v.w, amount:v.rest, description:`${fc.name} за ${mName}`+(v.usd?` (${fmtN(v.total)} $ × ${fmtN(v.rate)})`:'')});
+  const { data, error } = await sbClient.from('kassa').insert(rows).select();
+  if(error){ alert('Не удалось записать: '+error.message); return; }
+  data.forEach(r=>KASSA.push(mapKassaFromDb(r)));
+  // доли: перечисление и его комиссия — по процентам; наличные — автоматикой общего расхода
+  if(OWNERS.length&&date>=shareStart()){
+    for(const r of data){
+      if(shareWallets().includes(r.wallet)){
+        const parts=pctParts(-Number(r.amount), date);
+        if(parts){ const res=await sbClient.rpc('mm_share_assign', { p_kassa_id:r.id, p_parts:parts }); if(!res.error) applyAllocResult(r.id, res.data); }
+      } else {
+        const rate=walletCur(r.wallet)==='USD'?(v.usd?v.rate:(FX_RATES.USD||0)):null;
+        const res=await sbClient.rpc('mm_share_shared_expense', { p_kassa_id:r.id, p_rate:rate });
+        if(!res.error) (res.data||[]).forEach(x=>SHARE_ALLOC.push(mapShareAlloc(x)));
+      }
+    }
+  }
+  if(ownerNotifyEnabled('kassa')) notifyOwner(`📅 Оплачено: ${fc.name} за ${mName} — ${rows.filter(r=>r.category!=='bank_fee').map(r=>fmtW(r.amount,r.wallet)+' ('+walletName(r.wallet)+')').join(' + ')}`);
+  closeModal('modal-fixed-pay'); renderKassa(); toast('Оплата записана: '+fc.name);
+}
+const saveFixedPay = guardDoubleSubmit('saveFixedPay', (...a)=>_saveFixedPayImpl(...a));
+function openFixedSettings(){
+  const cats=[...(EXPENSE_CATS||[]).filter(c=>!c.hidden).map(c=>[c.id,c.name]), ...Object.entries(EXP_CATS).filter(([id])=>!['transfer','exchange'].includes(id))];
+  const wal=[['cash','Наличные (сум)'],['usd','Наличные $ (первый долларовый)'],['bank','Р/С'],...KASSA_WALLETS.filter(w=>!['cash','bank'].includes(w.id)&&w.active!==false).map(w=>[w.id,w.name])];
+  const sel=(opts,v,f,i)=>`<select onchange="updFixed(${i},'${f}',this.value)">${opts.map(([id,l])=>`<option value="${id}"${id===v?' selected':''}>${escapeHtml(l)}</option>`).join('')}</select>`;
+  document.getElementById('fixed-settings-body').innerHTML=`
+    <div style="font-size:11.5px;color:var(--text3);margin-bottom:8px;">Каждый месяц в кассе появляется карточка с кнопкой «Оплатить», бот напоминает в день оплаты. Сама оплата записывается только по кнопке.</div>
+    <table class="tbl" style="font-size:12px;"><thead><tr><th>Название</th><th>Сумма</th><th>Валюта</th><th>День</th><th>Категория</th><th>Откуда</th><th>С Р/С, сум</th><th>Комиссия</th><th></th></tr></thead><tbody>
+    ${FIXED_COSTS.map((fc,i)=>`<tr>
+      <td><input type="text" value="${escapeHtml(fc.name)}" onchange="updFixed(${i},'name',this.value)" style="width:150px;"></td>
+      <td><input type="text" value="${fc.amount}" onchange="updFixed(${i},'amount',this.value)" style="width:80px;"></td>
+      <td>${sel([['UZS','сум'],['USD','$']],fc.currency,'currency',i)}</td>
+      <td><input type="number" min="1" max="28" value="${fc.day}" onchange="updFixed(${i},'day',this.value)" style="width:50px;"></td>
+      <td>${sel(cats,fc.cat,'cat',i)}</td>
+      <td>${sel(wal,fc.wallet,'wallet',i)}</td>
+      <td><input type="text" value="${fc.bankPart||0}" onchange="updFixed(${i},'bankPart',this.value)" style="width:80px;"></td>
+      <td>${sel([['order','0,1%+1120'],['none','нет']],fc.bankFee||'none','bankFee',i)}</td>
+      <td><button class="btn xs" onclick="delFixed(${i})">✕</button></td></tr>`).join('')}
+    </tbody></table>
+    <button class="btn sm" style="margin-top:8px;" onclick="addFixed()">+ Добавить постоянный расход</button>`;
+  document.getElementById('modal-fixed-settings').classList.add('open');
+}
+async function updFixed(i, f, v){
+  const fc=FIXED_COSTS[i]; if(!fc) return;
+  if(['amount','bankPart'].includes(f)){ v=parseFloat(String(v).replace(/\s/g,'').replace(',','.')); if(isNaN(v)||v<0){ alert('Сумма — число'); openFixedSettings(); return; } }
+  if(f==='day'){ v=parseInt(v); if(!(v>=1&&v<=28)){ alert('День — от 1 до 28'); openFixedSettings(); return; } }
+  if(f==='name'){ v=String(v).trim(); if(!v){ alert('Название не может быть пустым'); openFixedSettings(); return; } }
+  fc[f]=v; await saveCompanySettings(); renderFixedCosts(); toast('Сохранено');
+}
+async function addFixed(){
+  FIXED_COSTS.push({id:'fc'+Date.now(), name:'Новый расход', cat:'other', currency:'UZS', amount:0, day:5, wallet:'cash', bankPart:0, bankFee:'none'});
+  await saveCompanySettings(); openFixedSettings(); renderFixedCosts();
+}
+async function delFixed(i){
+  if(!confirm('Удалить шаблон «'+FIXED_COSTS[i].name+'»? Уже записанные оплаты останутся.')) return;
+  FIXED_COSTS.splice(i,1); await saveCompanySettings(); openFixedSettings(); renderFixedCosts();
+}
+
 // ---- Автоматика долей (шаг 6в, 0091) ----
 // После начисления за дозвол/ТИР: если ПС собственника (не Исмата) и дата ≥ старта долей —
 // база переносит льготную цену с его доли Исмату и закрывает начисление оплатой с доли.
@@ -9476,9 +9674,9 @@ async function shareAfterDocCharge(financeId){
   (data.alloc||[]).forEach(r=>SHARE_ALLOC.push(mapShareAlloc(r)));
 }
 // После общего расхода не с Р/С: доли остальных по процентам переходят Исмату.
-async function shareAfterSharedExpense(kassaId){
+async function shareAfterSharedExpense(kassaId, rate){
   if(!kassaId||!OWNERS.length) return;
-  const { data, error } = await sbClient.rpc('mm_share_shared_expense', { p_kassa_id:kassaId });
+  const { data, error } = await sbClient.rpc('mm_share_shared_expense', { p_kassa_id:kassaId, p_rate:rate||null });
   if(error){ console.error('mm_share_shared_expense', error); return; }
   (data||[]).forEach(r=>SHARE_ALLOC.push(mapShareAlloc(r)));
 }
@@ -9492,7 +9690,7 @@ async function quickShareAssign(kid, ownerId){
   const k=KASSA.find(x=>x.id===kid); if(!k) return;
   const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:kid, p_parts:[{owner_id:ownerId, amount:kSigned(k)}] });
   if(error){ alert('Не удалось: '+error.message); return; }
-  applyAllocResult(kid, data); renderShares(); toast('Отмечено: '+ownerName(ownerId));
+  applyAllocResult(kid, data); await autoAssignFee(kid); renderShares(); toast('Отмечено: '+ownerName(ownerId));
 }
 let _shareKid=null;
 function openShareAssign(kid){
@@ -9518,7 +9716,7 @@ async function saveShareAssign(){
   const parts=[...document.querySelectorAll('.sa-part')].map(el=>({owner_id:el.dataset.owner, amount:sign*(parseFloat(unformatNumber(el.value))||0)})).filter(p=>p.amount);
   const { data, error } = await sbClient.rpc('mm_share_assign', { p_kassa_id:k.id, p_parts:parts });
   if(error){ alert('Не удалось: '+error.message); return; }
-  applyAllocResult(k.id, data); closeModal('modal-share-assign'); renderShares(); toast('Сохранено');
+  applyAllocResult(k.id, data); await autoAssignFee(k.id); closeModal('modal-share-assign'); renderShares(); toast('Сохранено');
 }
 function openShareTransfer(){
   const opts=OWNERS.map(o=>`<option value="${o.id}">${escapeHtml(o.name)}</option>`).join('');
@@ -9643,7 +9841,7 @@ function fillExpenseCats(){
   const sel=document.getElementById('exp-cat'); if(!sel) return;
   const cur=sel.value;
   const mine=(EXPENSE_CATS||[]).filter(c=>!c.hidden);
-  const builtIn=Object.entries(EXP_CATS).filter(([id])=>id!=='transfer'&&id!=='exchange');
+  const builtIn=Object.entries(EXP_CATS).filter(([id])=>!['transfer','exchange','bank_fee'].includes(id));
   sel.innerHTML=(mine.length?`<optgroup label="Мои категории">${mine.map(c=>`<option value="${c.id}">${c.icon?c.icon+' ':''}${escapeHtml(c.name)}${c.shared?' (общий)':''}</option>`).join('')}</optgroup>`:'')+
     `<optgroup label="Общие">${builtIn.map(([id,l])=>`<option value="${id}">${l}</option>`).join('')}</optgroup>`;
   if(cur&&[...sel.options].some(o=>o.value===cur)) sel.value=cur;
@@ -9654,6 +9852,7 @@ function fillExpenseCats(){
 function onExpCatChange(){
   const c=(EXPENSE_CATS||[]).find(x=>x.id===(document.getElementById('exp-cat')||{}).value);
   const row=document.getElementById('exp-project-row'); if(row) row.style.display=c&&c.project?'block':'none';
+  toggleExpExtra();
 }
 function openExpenseCats(){
   renderExpenseCatsList();
@@ -9685,7 +9884,7 @@ async function addExpenseCat(){
   nameEl.value=''; iconEl.value=''; document.getElementById('new-expcat-shared').checked=false; document.getElementById('new-expcat-project').checked=false;
   await saveCompanySettings(); renderExpenseCatsList(); fillExpenseCats(); toast('Категория добавлена: '+name);
 }
-const EXP_CATS={fuel:'⛽ Топливо',repair:'🔧 Ремонт',salary:'👤 Зарплата',tir_buy:'📋 Покупка ТИР',dozv_buy:'📄 Покупка ДОЗВОЛА',tax:'🏛 Налоги',office:'🏢 Офис',comm:'📱 Связь',transfer:'🔄 Перевод',exchange:'🔁 Обмен',other:'📦 Прочее'};
+const EXP_CATS={fuel:'⛽ Топливо',repair:'🔧 Ремонт',salary:'👤 Зарплата',tir_buy:'📋 Покупка ТИР',dozv_buy:'📄 Покупка ДОЗВОЛА',tax:'🏛 Налоги',office:'🏢 Офис',comm:'📱 Связь',transfer:'🔄 Перевод',exchange:'🔁 Обмен',bank_fee:'🏦 Комиссия банка',other:'📦 Прочее'};
 
 function kassaBalance(wallet){
   const init=KASSA_INIT[wallet]||0;
@@ -9695,6 +9894,7 @@ function kassaBalance(wallet){
 }
 
 function renderKassa(){
+  renderFixedCosts();
   const fW=(document.getElementById('kassa-wallet-filter')||{}).value||'';
   const fM=(document.getElementById('kassa-month')||{}).value||'';
   const fT=(document.getElementById('kassa-type-filter')||{}).value||'';
@@ -9773,14 +9973,29 @@ async function _saveExpenseImpl(){
     if(r.error){ alert('Не удалось сохранить расход: '+r.error); return; }
   } else {
     const toName=document.getElementById('exp-to').value;
+    // комиссия банка (шаг 6д): платёж с Р/С — отдельной записью, связанной с платежом
+    const feeKind=shareWallets().includes(wallet)?((document.getElementById('exp-fee')||{}).value||'none'):'none';
+    const fee=bankFeeAmount(feeKind, amount);
+    const pairId=fee>0?crypto.randomUUID():null;
+    // общий расход в долларах — нужен курс для деления по долям
+    let rate=null;
+    if(catDef&&catDef.shared&&walletCur(wallet)==='USD'){ rate=numVal('exp-rate'); if(!(rate>0)){ alert('Укажите курс $ для деления по долям'); return; } }
     const { data, error } = await sbClient.from('kassa').insert({
       company_id:CURRENT_PROFILE.company_id, wallet, type:'expense', date, category,
       to_name:toName,
-      description:desc, amount, project:project||null, source_id:((document.getElementById('exp-source')||{}).value)||null,
+      description:desc, amount, project:project||null, source_id:((document.getElementById('exp-source')||{}).value)||null, pair_id:pairId,
     }).select().single();
     if (error) { alert('Не удалось сохранить расход: '+error.message); return; }
     KASSA.push(mapKassaFromDb(data));
-    if(catDef&&catDef.shared) await shareAfterSharedExpense(data.id);
+    if(fee>0){
+      const { data:fData, error:fErr } = await sbClient.from('kassa').insert({
+        company_id:CURRENT_PROFILE.company_id, wallet, type:'expense', date, category:'bank_fee', pair_id:pairId,
+        to_name:toName, description:`Комиссия банка${feeKind==='card'?' (карта 0,5%)':' (0,1% + 1 120)'}: ${desc||toName||''}`, amount:fee,
+      }).select().single();
+      if(fErr) alert('Расход записан, но комиссию записать не удалось: '+fErr.message+'\nДобавьте её вручную.');
+      else KASSA.push(mapKassaFromDb(fData));
+    }
+    if(catDef&&catDef.shared) await shareAfterSharedExpense(data.id, rate);
     if(ownerNotifyEnabled('kassa')) notifyOwner(`➖ Касса (${walletName(wallet)}): расход ${fmtN(amount)} ${curLabel(wallet)}${toName?', '+toName:''}${desc?' ('+desc+')':''}.`);
   }
   closeModal('modal-add-expense');

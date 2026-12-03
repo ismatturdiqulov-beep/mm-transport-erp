@@ -93,11 +93,42 @@ async function statements(month: string) {
   return { items };
 }
 
+// Напоминание о постоянных расходах (шаг 6д): в день оплаты и потом раз в 3 дня, пока
+// за месяц не записана оплата (kassa.fixed_ref = '<id>:<YYYY-MM>'). Исмату в чат владельца.
+async function fixedReminders(dry: boolean) {
+  const now = new Date(Date.now() + 5 * 3600000);
+  const month = now.toISOString().slice(0, 7), day = now.getUTCDate();
+  const { data: co } = await db.from('companies').select('id').eq('account_type', 'admin').single();
+  const { data: cs } = await db.from('company_settings').select('fixed_costs, shares').eq('company_id', co.id).single();
+  const due: string[] = [];
+  // напоминания — с месяца старта новой схемы (раньше расходы записывались по-старому)
+  const start = cs?.shares?.start;
+  if (!start || month < String(start).slice(0, 7)) return { due, skipped: 'до старта ' + (start || '—') };
+  for (const fc of (cs?.fixed_costs || []) as any[]) {
+    if (!fc.day || day < fc.day) continue;
+    if ((day - fc.day) % 3 !== 0) continue;           // в день оплаты и каждые 3 дня после
+    const { count } = await db.from('kassa').select('id', { count: 'exact', head: true })
+      .eq('company_id', co.id).eq('fixed_ref', `${fc.id}:${month}`).eq('cancelled', false);
+    if (count) continue;
+    due.push(`• ${esc(fc.name)} — ${fmt(Number(fc.amount))} ${fc.currency === 'USD' ? '$' : 'сум'} (до ${fc.day}-го)${day > fc.day ? ' ⏳ просрочено' : ''}`);
+  }
+  if (!due.length) return { due: [] };
+  const text = `📅 <b>Постоянные расходы — пора оплатить</b>\n${due.join('\n')}\n\nСайт → Касса → «Оплатить» (сумма подставится, доли разделятся сами).`;
+  if (dry) return { due, text };
+  const chats = ((await db.from('owner_notify').select('chat_id')).data || []).map((x: any) => Number(x.chat_id));
+  for (const c of chats) await tg(c, text);
+  return { due, sent: chats.length };
+}
+
 Deno.serve(async (req) => {
   if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
   if (req.headers.get('x-cron-secret') !== CRON_SECRET) return new Response('Unauthorized', { status: 401 });
   const url = new URL(req.url);
   const mode = url.searchParams.get('mode') || 'run';
+  if (mode === 'fixed' || mode === 'fixed_test') {
+    try { return Response.json({ ok: true, ...(await fixedReminders(mode === 'fixed_test')) }); }
+    catch (e: any) { return Response.json({ ok: false, error: e?.message || String(e) }, { status: 500 }); }
+  }
   let month = url.searchParams.get('month');
   if (!month) { // прошлый месяц по Ташкенту
     const now = new Date(Date.now() + 5 * 3600000);
