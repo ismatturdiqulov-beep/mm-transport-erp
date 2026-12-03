@@ -15,6 +15,10 @@
 // (callback_query), чтобы не путать сообщения между несколькими ПС одного человека.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import Anthropic from 'npm:@anthropic-ai/sdk';
+import { parseQuickExpense, aiParseQuickExpense, myWallets } from './quick-expense.ts';
+// ключ Claude — тот же аккаунт Исмата, что и у бота «Ангрен Каолин» (секрет проекта)
+const anthropic = new Anthropic({ apiKey: Deno.env.get('AK_ANTHROPIC_API_KEY') });
 
 const TELEGRAM_BOT_TOKEN = Deno.env.get('TELEGRAM_BOT_TOKEN')!;
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
@@ -604,8 +608,143 @@ async function toggleTaskAndRerender(chatId: number, messageId: number, taskId: 
   }
 }
 
+// ================= Быстрая запись расхода (шаг 7, 2026-12-03) =================
+// Исмат пишет «заправка 500 000» — бот предлагает запись с кнопками. Без суммы —
+// заметка, как раньше. Запись — только после «✅ Записать».
+const QE_BUILTIN: Record<string, string> = {
+  fuel: '⛽ Топливо', repair: '🔧 Ремонт / запчасти', salary: '👤 Зарплата', tax: '🏛 Налоги',
+  office: '🏢 Офис', comm: '📱 Связь', other: '📦 Прочее',
+};
+async function qeContext(companyId: string) {
+  const [{ data: cs }, { data: ws }] = await Promise.all([
+    supabase.from('company_settings').select('expense_cats, fx_rates').eq('company_id', companyId).maybeSingle(),
+    supabase.from('kassa_wallets').select('id, name, icon, currency, active, sort_order').eq('company_id', companyId).order('sort_order'),
+  ]);
+  const cats = ((cs?.expense_cats || []) as any[]).filter((c) => !c.hidden);
+  return { cats, wallets: (ws || []) as any[], usdRate: Number(cs?.fx_rates?.USD || 0) };
+}
+function qeCatLabel(ctx: any, id: string) {
+  const c = ctx.cats.find((x: any) => x.id === id);
+  return c ? `${c.icon ? c.icon + ' ' : ''}${c.name}` : (QE_BUILTIN[id] || id);
+}
+function qeWallet(ctx: any, id: string) { return ctx.wallets.find((w: any) => w.id === id) || { id, name: id }; }
+function qeCur(ctx: any, wid: string) { return (qeWallet(ctx, wid).currency || 'UZS') === 'USD' ? '$' : 'сум'; }
+function qeCardText(d: any, ctx: any, head = '💸 <b>Записать расход?</b>') {
+  const p = d.proposal, w = qeWallet(ctx, p.wallet);
+  return `${head}\n<b>${fmtN(p.amount)} ${qeCur(ctx, p.wallet)}</b> · ${w.icon || '💰'} ${w.name}\nКатегория: ${qeCatLabel(ctx, p.cat)}\n<i>«${String(d.text).replace(/</g, '&lt;').slice(0, 200)}»</i>`;
+}
+function qeKeyboard(id: number) {
+  return { inline_keyboard: [
+    [{ text: '✅ Записать', callback_data: `qe_ok:${id}` }],
+    [{ text: '🏷 Категория', callback_data: `qe_cm:${id}` }, { text: '👛 Кошелёк', callback_data: `qe_wm:${id}` }],
+    [{ text: '📝 Это заметка', callback_data: `qe_note:${id}` }, { text: '❌ Отмена', callback_data: `qe_no:${id}` }],
+  ] };
+}
+// ВЫКЛЮЧЕНО (Исмат 2026-12-03: «запись расходов через бота оставим на потом»). Код готов,
+// включить — QE_ENABLED = true (и нужен рабочий ключ Claude: AK_ANTHROPIC_API_KEY).
+const QE_ENABLED = false;
+async function qeTryPropose(chatId: number, companyId: string, text: string): Promise<boolean> {
+  if (!QE_ENABLED) return false;
+  if (!/d/.test(text)) return false;                       // без цифр — сразу заметка, ИИ не тратим
+  const ctx = await qeContext(companyId);
+  let p: any = null;
+  try {
+    const ai = await aiParseQuickExpense(text, ctx.cats, ctx.wallets, anthropic);
+    if (ai === 'note') return false;                          // ИИ решил: это заметка
+    p = ai;
+  } catch (e) { console.error('ai parse', e); }
+  if (!p) p = parseQuickExpense(text, ctx.cats, ctx.wallets); // запасной вариант — правила
+  if (!p) return false;
+  const { data: d, error } = await supabase.from('mm_bot_drafts').insert({ company_id: companyId, chat_id: chatId, text, proposal: p }).select().single();
+  if (error || !d) return false;
+  await tg('sendMessage', { chat_id: chatId, text: qeCardText(d, ctx), parse_mode: 'HTML', reply_markup: qeKeyboard(d.id) });
+  return true;
+}
+async function qeEdit(cq: any, text: string, keyboard: any = { inline_keyboard: [] }) {
+  await tg('editMessageText', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, text, parse_mode: 'HTML', reply_markup: keyboard });
+}
+// Возвращает true, если нажатие было по карточке быстрой записи.
+async function qeCallback(cq: any): Promise<boolean> {
+  const m = /^qe_(ok|cm|wm|note|no|undo|c|w):(\d+)(?::(.+))?$/.exec(cq.data || '');
+  if (!m) return false;
+  const [, op, idStr, arg] = m;
+  const chatId = cq.message.chat.id;
+  const answer = (text = '', alert = false) => tg('answerCallbackQuery', { callback_query_id: cq.id, text, show_alert: alert });
+  const { data: owner } = await supabase.from('owner_notify').select('id').eq('chat_id', chatId).maybeSingle();
+  const { data: d } = await supabase.from('mm_bot_drafts').select('*').eq('id', Number(idStr)).maybeSingle();
+  if (!owner || !d || Number(d.chat_id) !== Number(chatId)) { await answer('Недоступно', true); return true; }
+  const ctx = await qeContext(d.company_id);
+  if (op === 'undo') {
+    if (d.status !== 'saved' || !d.kassa_id) { await answer('Нечего отменять'); return true; }
+    const { error } = await supabase.rpc('mm_cancel_kassa', { p_id: d.kassa_id, p_reason: 'отменено в боте' });
+    if (error) { await answer('Не удалось: ' + error.message, true); return true; }
+    await supabase.from('mm_bot_drafts').update({ status: 'undone' }).eq('id', d.id);
+    await qeEdit(cq, qeCardText(d, ctx, '↩ <b>Запись отменена</b> (в кассе осталась с пометкой «отменена»)'));
+    await answer('Отменено'); return true;
+  }
+  if (d.status !== 'draft') { await answer('Уже решено'); return true; }
+  if (op === 'no') {
+    await supabase.from('mm_bot_drafts').update({ status: 'cancelled' }).eq('id', d.id);
+    await qeEdit(cq, qeCardText(d, ctx, '❌ <b>Не записано</b>')); await answer(); return true;
+  }
+  if (op === 'note') {
+    await createDriverMessage({ companyId: d.company_id, telegramLinkId: null, fleetId: null, messageText: `📝 Заметка (директор): ${d.text}`, photoPath: null, voicePath: null });
+    await supabase.from('mm_bot_drafts').update({ status: 'note' }).eq('id', d.id);
+    await qeEdit(cq, `📝 Сохранено как заметка в Диалогах:\n«${String(d.text).replace(/</g, '&lt;')}»`); await answer(); return true;
+  }
+  if (op === 'cm') {
+    const list = [...ctx.cats.map((c: any) => [c.id, `${c.icon ? c.icon + ' ' : ''}${c.name}`]), ...Object.entries(QE_BUILTIN)];
+    const rows: any[] = []; for (let i = 0; i < list.length; i += 2) rows.push(list.slice(i, i + 2).map(([id, l]: any) => ({ text: String(l).slice(0, 30), callback_data: `qe_c:${d.id}:${id}` })));
+    await qeEdit(cq, qeCardText(d, ctx, '🏷 <b>Выберите категорию</b>'), { inline_keyboard: rows }); await answer(); return true;
+  }
+  if (op === 'wm') {
+    const rows = myWallets(ctx.wallets).map((w: any) => [{ text: `${w.icon || '💰'} ${w.name}${(w.currency || 'UZS') === 'USD' ? ' ($)' : ''}`.slice(0, 40), callback_data: `qe_w:${d.id}:${w.id}` }]);
+    await qeEdit(cq, qeCardText(d, ctx, '👛 <b>Из какого кошелька?</b>'), { inline_keyboard: rows }); await answer(); return true;
+  }
+  if (op === 'c' || op === 'w') {
+    const p = { ...d.proposal, [op === 'c' ? 'cat' : 'wallet']: arg };
+    if (op === 'w') p.currency = (qeWallet(ctx, arg).currency || 'UZS');
+    await supabase.from('mm_bot_drafts').update({ proposal: p }).eq('id', d.id);
+    d.proposal = p;
+    await qeEdit(cq, qeCardText(d, ctx), qeKeyboard(d.id)); await answer('Изменено'); return true;
+  }
+  if (op === 'ok') {
+    const p = d.proposal;
+    const today = new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10);
+    const { data: k, error } = await supabase.from('kassa').insert({
+      company_id: d.company_id, wallet: p.wallet, type: 'expense', date: today, category: p.cat, description: d.text, amount: p.amount,
+    }).select().single();
+    if (error || !k) { await answer('Не удалось записать: ' + (error?.message || ''), true); return true; }
+    await supabase.from('mm_bot_drafts').update({ status: 'saved', kassa_id: k.id }).eq('id', d.id);
+    // общий расход — доли остальных по процентам (с даты старта долей; доллары — по курсу из настроек)
+    const usd = (qeWallet(ctx, p.wallet).currency || 'UZS') === 'USD';
+    const { data: sh } = await supabase.rpc('mm_share_shared_expense', { p_kassa_id: k.id, p_rate: usd ? (ctx.usdRate || null) : null });
+    const shareNote = Array.isArray(sh) && sh.length ? '\nОбщий расход — разделён по долям.' : '';
+    await qeEdit(cq, qeCardText(d, ctx, '✅ <b>Записано в кассу</b>') + shareNote, { inline_keyboard: [[{ text: '↩ Отменить', callback_data: `qe_undo:${d.id}` }]] });
+    await answer('Записано'); return true;
+  }
+  await answer(); return true;
+}
+
 Deno.serve(async (req) => {
   if (req.method !== 'POST') return new Response('ok');
+  // Пробный разбор быстрой записи (без Telegram, без записи): ?mode=qe_test + x-cron-secret,
+  // тело {texts:[...]} → как ИИ и правила поняли каждое сообщение.
+  const reqUrl = new URL(req.url);
+  if (reqUrl.searchParams.get('mode') === 'qe_test') {
+    if (req.headers.get('x-cron-secret') !== Deno.env.get('CRON_SECRET')) return new Response('Unauthorized', { status: 401 });
+    const body = await req.json().catch(() => ({}));
+    const companyId = await getAdminCompanyId();
+    const ctx = await qeContext(companyId!);
+    const out: any[] = [];
+    for (const t of (body.texts || []) as string[]) {
+      let ai: any = null, err = '';
+      const t0 = Date.now();
+      try { ai = /\d/.test(t) ? await aiParseQuickExpense(t, ctx.cats, ctx.wallets, anthropic) : 'note (без цифр)'; } catch (e: any) { err = e?.message || String(e); }
+      out.push({ text: t, ai, ms: Date.now() - t0, err, rules: parseQuickExpense(t, ctx.cats, ctx.wallets) });
+    }
+    return Response.json(out);
+  }
 
   let update: any;
   try {
@@ -617,6 +756,7 @@ Deno.serve(async (req) => {
   // --- Нажатие inline-кнопки (выбор машины для сообщения, или чекбокс задачи) ---
   if (update.callback_query) {
     const cq = update.callback_query;
+    if (await qeCallback(cq)) return new Response('ok');
     const chatId: number = cq.message.chat.id;
     const docvehM = /^docveh:([0-9a-f-]+):([0-9a-f-]+)$/.exec(cq.data || '');
     const taskM = /^task_toggle:([0-9a-f-]+)$/.exec(cq.data || '');
@@ -803,6 +943,8 @@ Deno.serve(async (req) => {
     // контрагентов, помечена как от директора — решение пользователя 2026-08-11.
     const ownerHasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
     const ownerHasVoice = !!message.voice;
+    // сообщение с суммой — предложить запись расхода (шаг 7); без суммы — заметка, как раньше
+    if (text && !ownerHasPhoto && !ownerHasVoice && await qeTryPropose(chatId, adminCompanyId, text)) return new Response('ok');
     if (text || ownerHasPhoto || ownerHasVoice) {
       let photoPath: string | null = null;
       let voicePath: string | null = null;
