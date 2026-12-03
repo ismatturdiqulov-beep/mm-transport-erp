@@ -34,3 +34,7 @@ Angren_kaolin/*.pdf
 Angren_kaolin/*.sql
 Angren_kaolin/*.json
 Angren_kaolin/.*
+
+# Банковские выписки — реальные финансовые данные, никогда не публиковать
+vipiski/
+*.mt940
