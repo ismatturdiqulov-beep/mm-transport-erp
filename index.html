@@ -9787,12 +9787,13 @@ async function vatDeleteDraft(){
 // НДС в прибыль не входит. Основные средства (техника) — не расход сразу, амортизацию считает бухгалтер.
 // Расходы без счёт-фактур (наличные) налоговая не принимает — здесь не учитываются.
 // Это ориентир для объяснения; фактический налог на прибыль Исмат вводит после отчёта бухгалтера.
-let PROFIT_YEAR='';
+let PROFIT_YEAR='', PROFIT_Q=0;   // 0 — весь год, 1..4 — квартал (налог на прибыль считается поквартально)
+const profitQ=m=>Math.ceil(+m.slice(5,7)/3);
 function profitRate(){ return Number((SHARES.profitTax||{}).rate)||15; }
 function profitEntities(){ const out=[]; OWNERS.forEach(o=>{ out.push({id:o.id, name:o.isMain?o.name.split(' ')[0]+' — ММ':o.name, short:o.name.split(' ')[0], isMain:o.isMain}); if(o.isMain) out.push({id:'angren', name:o.name.split(' ')[0]+' — Ангрен Каолин', short:'Ангрен'}); }); return out; }
-function profitCalc(year){
+function profitCalc(year, q){
   const PE=profitEntities();
-  const months=VAT_MONTHS.filter(m=>m.month.slice(0,4)===year).sort((a,b)=>a.month<b.month?-1:1);
+  const months=VAT_MONTHS.filter(m=>m.month.slice(0,4)===year&&(!q||profitQ(m.month)===q)).sort((a,b)=>a.month<b.month?-1:1);
   const payBy={}; payrollCalc().rows.filter(x=>x.payer&&x.salary>0).forEach(x=>{ payBy[x.payer.ownerId]=(payBy[x.payer.ownerId]||0)+x.salary+x.esp; });
   const F=['sales','buy','ndVat','pay','profit'], tot={}, assets=[];
   PE.forEach(o=>{ tot[o.id]={}; F.forEach(f=>tot[o.id][f]=0); });
@@ -9819,6 +9820,7 @@ async function openProfitReport(){
   renderProfitReport(); openModal('modal-profit');
 }
 function profitSetYear(y){ PROFIT_YEAR=y; renderProfitReport(); }
+function profitSetQ(q){ PROFIT_Q=q; renderProfitReport(); }
 async function profitSetRate(v){
   const n=Number(String(v).replace(',','.')); if(!(n>0&&n<100)){ alert('Ставка — число от 0 до 100'); return; }
   SHARES.profitTax={...(SHARES.profitTax||{}), rate:n}; await saveCompanySettings(); renderProfitReport();
@@ -9827,7 +9829,8 @@ function renderProfitReport(){
   const PE=profitEntities();
   const body=document.getElementById('profit-body'); if(!body) return;
   const years=[...new Set(VAT_MONTHS.map(m=>m.month.slice(0,4)).concat([todayStr.slice(0,4)]))].sort();
-  const c=profitCalc(PROFIT_YEAR), rate=profitRate(), main=mainOwner();
+  const c=profitCalc(PROFIT_YEAR, PROFIT_Q), cy=profitCalc(PROFIT_YEAR, 0), rate=profitRate(), main=mainOwner();
+  const QN=['','янв–мар','апр–июн','июл–сен','окт–дек'], period=PROFIT_Q?`${PROFIT_Q} квартал ${PROFIT_YEAR} (${QN[PROFIT_Q]})`:`${PROFIT_YEAR} год`;
   const num=v=>`<td style="text-align:right;font-family:var(--mono);">${v?fmtN(v):'—'}</td>`;
   const prof=v=>`<td style="text-align:right;font-family:var(--mono);font-weight:700;color:${v<0?'var(--red)':'var(--green)'};">${fmtN(v)}</td>`;
   const dot=id=>`<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${vatColor(id)};margin-right:5px;"></span>`;
@@ -9835,17 +9838,22 @@ function renderProfitReport(){
   const unas=c.rows.reduce((s,r)=>s+r.unassigned,0);
   const head=`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
     ${years.map(y=>`<button class="btn xs ${y===PROFIT_YEAR?'primary':''}" onclick="profitSetYear('${y}')">${y}</button>`).join('')}
+    <span style="width:10px;"></span>${[0,1,2,3,4].map(q=>`<button class="btn xs ${q===PROFIT_Q?'primary':''}" onclick="profitSetQ(${q})">${q?q+' кв.':'весь год'}</button>`).join('')}
     <span style="margin-left:auto;font-size:12px;">Ставка налога на прибыль: <input type="text" value="${rate}" style="width:46px;padding:3px;text-align:center;" onchange="profitSetRate(this.value)"> %</span></div>`;
   if(!c.rows.length){ body.innerHTML=head+`<div class="info-box">За ${PROFIT_YEAR} год реестры НДС не загружены. Загрузите их в «🧾 НДС по реестру».</div>`; return; }
   const warn=(unas?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">В реестрах не размечено ${unas} счёт-фактур — прибыль неполная.</span></div>`:'')+
     (!Object.keys(c.payBy).length?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Оклады сотрудников не заполнены — зарплата и ЕСП в расходы не попали.</span></div>`:'');
-  const summary=`<table class="tbl" style="font-size:12.5px;margin-bottom:12px;"><thead><tr><th>Собственник — за ${c.rows.length} мес. ${PROFIT_YEAR}</th><th style="text-align:right">Продажи без НДС</th><th style="text-align:right">Покупки без НДС</th><th style="text-align:right" title="НДС, который ГНИ не приняла к зачёту — становится расходом">НДС не к зачёту</th><th style="text-align:right">Зарплата + ЕСП</th><th style="text-align:right">Прибыль</th><th style="text-align:right">Налог ${rate}% (ориентир)</th></tr></thead><tbody>
+  const summary=`<table class="tbl" style="font-size:12.5px;margin-bottom:12px;"><thead><tr><th>Собственник — ${period}${c.rows.length<(PROFIT_Q?3:12)?` <span style="font-weight:400;color:var(--amber);">(загружено ${c.rows.length} мес.)</span>`:''}</th><th style="text-align:right">Продажи без НДС</th><th style="text-align:right">Покупки без НДС</th><th style="text-align:right" title="НДС, который ГНИ не приняла к зачёту — становится расходом">НДС не к зачёту</th><th style="text-align:right">Зарплата + ЕСП</th><th style="text-align:right">Прибыль</th><th style="text-align:right">Налог ${rate}% (ориентир)</th></tr></thead><tbody>
     ${PE.map(o=>{ const t=c.tot[o.id]; return `<tr><td>${dot(o.id)}${escapeHtml(o.name)}${o.isMain?' ⭐':''}</td>${num(t.sales)}${num(t.buy)}${num(t.ndVat)}${num(t.pay)}${prof(t.profit)}
       <td style="text-align:right;font-family:var(--mono);">${fmtN(t.profit*rate/100)}${t.profit<0?'<div style="font-size:10.5px;color:var(--text3);">убыток уменьшает налог ММ</div>':''}</td></tr>`; }).join('')}
     <tr style="background:var(--surface2);font-weight:600;"><td>ММ в целом</td>${num(all.sales)}${num(all.buy)}${num(all.ndVat)}${num(all.pay)}${prof(all.profit)}<td style="text-align:right;font-family:var(--mono);">${fmtN(Math.max(0,all.profit)*rate/100)}</td></tr></tbody></table>`;
-  const monthly=`<div style="font-weight:600;margin:4px 0 6px;">По месяцам — прибыль</div>
+  const monthly=`<div style="font-weight:600;margin:4px 0 6px;">По месяцам и кварталам — прибыль</div>
     <table class="tbl" style="font-size:12px;margin-bottom:12px;"><thead><tr><th>Месяц</th>${PE.map(o=>`<th style="text-align:right">${dot(o.id)}${escapeHtml(o.short)}</th>`).join('')}<th style="text-align:right">ММ</th></tr></thead><tbody>
-    ${c.rows.map(r=>`<tr><td>${vatMonthLabel(r.month)}${r.unassigned?` <span class="tag amber" title="не размечено">${r.unassigned}</span>`:''}</td>${PE.map(o=>prof(r.by[o.id].profit)).join('')}${prof(PE.reduce((s,o)=>s+r.by[o.id].profit,0))}</tr>`).join('')}</tbody></table>`;
+    ${[1,2,3,4].map(q=>{ const rs=cy.rows.filter(r=>profitQ(r.month)===q); if(!rs.length) return '';
+      const qp=id=>rs.reduce((s,r)=>s+r.by[id].profit,0), qa=PE.reduce((s,o)=>s+qp(o.id),0);
+      return rs.map(r=>`<tr><td>${vatMonthLabel(r.month)}${r.unassigned?` <span class="tag amber" title="не размечено">${r.unassigned}</span>`:''}</td>${PE.map(o=>prof(r.by[o.id].profit)).join('')}${prof(PE.reduce((s,o)=>s+r.by[o.id].profit,0))}</tr>`).join('')+
+        `<tr style="background:var(--surface2);font-weight:600;"><td>Итого ${q} кв.${rs.length<3?' <span style="font-weight:400;font-size:11px;color:var(--amber);">('+rs.length+' из 3 мес.)</span>':''}</td>${PE.map(o=>prof(qp(o.id))).join('')}${prof(qa)}</tr>`+
+        `<tr style="background:var(--surface2);"><td style="font-size:11.5px;">налог ${rate}% за ${q} кв.</td>${PE.map(o=>`<td style="text-align:right;font-family:var(--mono);font-size:11.5px;">${fmtN(qp(o.id)*rate/100)}</td>`).join('')}<td style="text-align:right;font-family:var(--mono);font-size:11.5px;font-weight:600;">${fmtN(Math.max(0,qa)*rate/100)}</td></tr>`; }).join('')}</tbody></table>`;
   const assets=c.assets.length?`<div style="font-weight:600;margin:4px 0 6px;">Основные средства — не в расходах (амортизацию считает бухгалтер)</div>
     <table class="tbl" style="font-size:12px;margin-bottom:12px;"><tbody>${c.assets.map(a=>`<tr><td>${vatMonthLabel(a.month)}</td><td>${escapeHtml(a.name)}</td><td>${escapeHtml(vatAssignName(a.assign))}</td>${num(a.net)}</tr>`).join('')}</tbody></table>`:'';
   body.innerHTML=head+warn+summary+monthly+assets+`<div style="font-size:11.5px;color:var(--text3);line-height:1.5;">
