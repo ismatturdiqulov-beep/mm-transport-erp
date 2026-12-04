@@ -9755,7 +9755,7 @@ function renderVatRegistry(){
     <tr style="background:var(--surface2);font-weight:600;"><td>ММ в целом по реестру</td>${cell(c.total.out)}${cell(c.total.in)}<td colspan="4" style="text-align:right">${mmNet>=0?'к уплате '+fmtN(mmNet):'минус '+fmtN(-mmNet)+' — остаётся предоплатой в ГНИ'}</td>${cell(c.total.netOut)}${cell(c.total.netIn)}</tr></tbody></table>`;
   const warn=(c.unassigned?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Не указано чьё: <b>${c.unassigned}</b> счёт-фактур${c.unassignedVat?`, НДС ${fmtN(c.unassignedVat)}`:''}. Итоги неполные.</span></div>`:'')+
     (M.month<st.slice(0,7)?`<div class="info-box" style="margin-bottom:8px;">🧪 Тренировка: доли начинаются с ${fmt(st)}, поэтому за ${vatMonthLabel(M.month)} деньги между долями не переводятся — только разбор и итоги.</div>`:'')+
-    (done?`<div class="info-box" style="margin-bottom:8px;">✅ Месяц подтверждён — изменить нельзя.</div>`:'');
+    (done?`<div class="info-box" style="margin-bottom:8px;">✅ Месяц подтверждён${M.confirmed_at?' '+fmt(M.confirmed_at.slice(0,10)):''} — НДС переведён между долями, изменить нельзя (можно только отменить подтверждение последнего месяца).</div>`:'');
   body.innerHTML=months+load+warn+sum+
     `<div style="font-size:11.5px;color:var(--text3);margin-bottom:6px;">«Общая» делится по %: ${c.pc?OWNERS.map(o=>o.name+' '+(c.pc.p[o.id]||0)+'%').join(' / '):'проценты не заданы — вся общая часть у Исмата'}. Минусовой НДС не возвращается — переносится зачётом на следующий месяц (как предоплата в ГНИ). Счета без НДС тоже размечайте — они нужны для прибыли. Выбор запоминается по СТИР фирмы.</div>
     <table class="tbl" style="font-size:12px;"><thead><tr><th>Дата</th><th></th><th>Фирма</th><th style="text-align:right">Без НДС</th><th style="text-align:right">НДС</th><th>Чей</th></tr></thead><tbody>
@@ -9798,17 +9798,54 @@ function vatSetAssign(i, val){
 function vatFoot(){
   const f=document.getElementById('vat-foot'); if(!f) return;
   const M=VAT_MONTH, can=M&&M.status!=='confirmed';
+  const real=M&&M.month>=shareStart().slice(0,7);
+  const unas=M?M.rows.filter(r=>!r.assign).length:0;
+  const lastConf=M&&M.status==='confirmed'&&!VAT_MONTHS.some(v=>v.status==='confirmed'&&v.month>M.month);
   f.innerHTML=`${can&&M.id?'<button class="btn danger" onclick="vatDeleteDraft()">Удалить черновик</button>':''}
+    ${lastConf?'<button class="btn danger" onclick="vatUnconfirm()" title="Например, бухгалтер прислал исправленный реестр. Перевод между долями отменится встречными движениями">↩ Отменить подтверждение</button>':''}
     <button class="btn" onclick="closeModal('modal-vat')">Закрыть</button>
-    ${can?'<button class="btn primary" onclick="vatSaveDraft()">💾 Сохранить</button>':''}`;
+    ${can?'<button class="btn" onclick="vatSaveDraft()">💾 Сохранить</button>':''}
+    ${can&&real?`<button class="btn primary" onclick="vatConfirm()" ${unas?`disabled title="Сначала разметьте все счёт-фактуры (осталось ${unas})"`:''}>✅ Подтвердить и перевести</button>`:''}`;
 }
-async function vatSaveDraft(){
+// Подтверждение: НДС собственников (кроме Исмата) к уплате переходит из их доли в долю Исмата (0100).
+async function vatConfirm(){
   const M=VAT_MONTH; if(!M||M.status==='confirmed') return;
+  if(M.rows.some(r=>!r.assign)){ alert('Сначала разметьте все счёт-фактуры.'); return; }
+  if(!(await vatSaveDraft(true))) return;   // свежие итоги (с зачётом прошлых месяцев) — в базу
+  const t=VAT_MONTH.totals||{}, main=mainOwner();
+  const lines=OWNERS.filter(o=>!o.isMain).map(o=>{ const x=t[o.id]||{};
+    return x.pay>0?`• ${o.name}: ${fmtN(x.pay)} сум → в долю ${main.name}`:`• ${o.name}: к уплате 0${x.credit?` (зачёт на следующий месяц ${fmtN(x.credit)})`:''}`; });
+  if(!confirm(`Подтвердить НДС за ${vatMonthLabel(M.month)}?\n\n${lines.join('\n')}\n\nПосле подтверждения месяц изменить нельзя (только отменить подтверждение).`)) return;
+  const { data, error } = await sbClient.rpc('mm_vat_confirm', { p_month:M.month });
+  if(error){ alert('Не удалось подтвердить: '+error.message); return; }
+  vatApplyRpc(data);
+  toast(`НДС за ${vatMonthLabel(M.month)} подтверждён`);
+}
+async function vatUnconfirm(){
+  const M=VAT_MONTH; if(!M||M.status!=='confirmed') return;
+  const reason=prompt(`Отменить подтверждение НДС за ${vatMonthLabel(M.month)}?\nПеревод между долями отменится встречными движениями (ничего не удаляется).\n\nПричина:`);
+  if(reason===null) return;
+  if(!reason.trim()){ alert('Укажите причину'); return; }
+  const { data, error } = await sbClient.rpc('mm_vat_unconfirm', { p_month:M.month, p_reason:reason.trim() });
+  if(error){ alert('Не удалось отменить: '+error.message); return; }
+  vatApplyRpc(data);
+  toast(`Подтверждение НДС за ${vatMonthLabel(M.month)} отменено`);
+}
+function vatApplyRpc(data){
+  const m=data.month;
+  VAT_MONTHS=VAT_MONTHS.filter(v=>v.month!==m.month).concat(m).sort((a,b)=>a.month<b.month?-1:1);
+  VAT_MONTH={...m, rows:vatNormRows((m.rows||[]).map(r=>({...r})))}; VAT_DIRTY=false;
+  SHARE_ALLOC=SHARE_ALLOC.concat((data.alloc||[]).map(mapShareAlloc));
+  renderVatRegistry();
+  if(document.getElementById('page-shares')?.classList.contains('active')) renderShares();
+}
+async function vatSaveDraft(quiet){
+  const M=VAT_MONTH; if(!M||M.status==='confirmed') return false;
   const c=vatCalc(M.rows, M.month), totals={};
   OWNERS.forEach(o=>{ const x=c.t[o.id]; totals[o.id]={out:Math.round(x.out), in:Math.round(x.in), net:Math.round(x.net), creditPrev:Math.round(x.creditPrev), pay:Math.round(x.pay), credit:Math.round(x.credit)}; });
   const rec={company_id:CURRENT_PROFILE.company_id, month:M.month, rows:M.rows, totals, status:'draft', file_name:M.file_name||null, updated_at:new Date().toISOString()};
   const res=await sbClient.from('mm_vat_months').upsert(rec,{onConflict:'company_id,month'}).select().single();
-  if(res.error){ alert('Не удалось сохранить: '+res.error.message); return; }
+  if(res.error){ alert('Не удалось сохранить: '+res.error.message); return false; }
   // запомнить выбор по СТИР (кроме Ангрена — он и так автоматически)
   const angren=SHARES.vatAngrenStir||['301015952']; SHARES.vatStir=SHARES.vatStir||{}; let mem=0;
   M.rows.forEach(r=>{ if(r.assign&&!angren.includes(r.stir)&&SHARES.vatStir[r.stir]!==r.assign){ SHARES.vatStir[r.stir]=r.assign; mem++; } });
@@ -9816,7 +9853,8 @@ async function vatSaveDraft(){
   if(mem) await saveCompanySettings();
   VAT_MONTHS=VAT_MONTHS.filter(v=>v.month!==M.month).concat(res.data).sort((a,b)=>a.month<b.month?-1:1);
   VAT_MONTH={...res.data, rows:res.data.rows.map(r=>({...r}))}; VAT_DIRTY=false;
-  renderVatRegistry(); toast('НДС за '+M.month+' сохранён'+(c.unassigned?` (не указано чьё: ${c.unassigned})`:''));
+  renderVatRegistry(); if(!quiet) toast('НДС за '+M.month+' сохранён'+(c.unassigned?` (не указано чьё: ${c.unassigned})`:''));
+  return true;
 }
 async function vatDeleteDraft(){
   const M=VAT_MONTH; if(!M||!M.id||M.status==='confirmed') return;
@@ -10037,7 +10075,7 @@ async function acceptAllSureSuggestions(){
   }
   renderShares(); toast(`Принято: ${ok} из ${list.length}`);
 }
-const SHARE_KIND={opening:'Стартовая доля',kassa:'Операция Р/С',transfer:'Передача',dozv:'Дозвол',tir:'ТИР',shared_exp:'Общий расход',correction:'Корректировка'};
+const SHARE_KIND={opening:'Стартовая доля',kassa:'Операция Р/С',transfer:'Передача',dozv:'Дозвол',tir:'ТИР',shared_exp:'Общий расход',correction:'Корректировка',vat:'НДС'};
 function renderShareHistory(){
   const tb=document.getElementById('shares-history'); if(!tb) return;
   const oid=(document.getElementById('shares-owner-filter')||{}).value||'';

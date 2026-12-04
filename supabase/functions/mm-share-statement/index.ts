@@ -14,7 +14,7 @@ const db = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SE
 
 const KIND: Record<string, string> = {
   opening: 'Стартовая доля', kassa: 'Операции по Р/С', transfer: 'Передачи между долями',
-  dozv: 'Дозволы', tir: 'ТИР', shared_exp: 'Общие расходы', correction: 'Корректировки',
+  dozv: 'Дозволы', tir: 'ТИР', shared_exp: 'Общие расходы', correction: 'Корректировки', vat: 'НДС (по реестру счёт-фактур)',
 };
 const MONTHS = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
 const fmt = (n: number) => Math.round(n).toLocaleString('ru-RU').replace(/ /g, ' ');
