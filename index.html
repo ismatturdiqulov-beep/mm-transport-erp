@@ -990,6 +990,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
     <div class="page-hdr">
       <div><h2>Доли собственников на Р/С</h2><div class="ph-sub">Чьи деньги лежат на расчётном счёте. Касса и акты сверки от этого не меняются.</div></div>
       <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="openProfitReport()" title="Предварительная прибыль каждого собственника по реестрам счёт-фактур">📈 Прибыль</button>
         <button class="btn" onclick="openVatRegistry()" title="Разбор НДС по собственникам из реестра счёт-фактур бухгалтера">🧾 НДС по реестру</button>
         <button class="btn" onclick="openShareTransfer()">⇄ Передача между долями</button>
         <button class="btn" onclick="openShareSettings()">⚙️ Старт и проценты</button>
@@ -3126,6 +3127,13 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
     <div class="modal-head"><h3>🧾 НДФЛ и ЕСП сотрудников — в месяц</h3><span class="modal-close" onclick="closeModal('modal-payroll')">×</span></div>
     <div class="modal-body" id="payroll-body"></div>
     <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-payroll')">Закрыть</button></div>
+  </div>
+</div>
+<div class="overlay" id="modal-profit">
+  <div class="modal" style="max-width:1000px;">
+    <div class="modal-head"><h3>📈 Предварительная прибыль по собственникам</h3><span class="modal-close" onclick="closeModal('modal-profit')">×</span></div>
+    <div class="modal-body" id="profit-body"></div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-profit')">Закрыть</button></div>
   </div>
 </div>
 <div class="overlay" id="modal-vat">
@@ -9608,7 +9616,8 @@ function vatParseWorkbook(wb){
       if(d instanceof Date) d=d.toISOString().slice(0,10);
       else { const m=String(d||'').match(/(\d{2})\.(\d{2})\.(\d{4})/); d=m?`${m[3]}-${m[2]}-${m[1]}`:String(d||''); }
       rows.push({dir, name:name.replace(/\s+/g,' ').trim(), stir:String(stir).trim(), num:String(vatCellVal(row.getCell(5))??'').trim(),
-        date:d, net:Math.round(net*100)/100, vat:Math.round(vat*100)/100, assign:'', auto:''});
+        date:d, net:Math.round(net*100)/100, vat:Math.round(vat*100)/100, assign:'', auto:'',
+        ndVat:dir==='in'?Math.round((Number(vatCellVal(row.getCell(10)))||0)*100)/100:0});
     });
   });
   return rows;
@@ -9624,11 +9633,13 @@ function vatPrevCredits(month){
   const out={}; if(prev) Object.entries(prev.totals||{}).forEach(([id,x])=>{ out[id]=x.credit||0; });
   return out;
 }
+// % для «общих» счёт-фактур; для месяцев раньше первой даты процентов — самые ранние проценты
+function vatPcts(month){ return currentPcts(month+'-28')||(SHARES.pcts||[]).slice().sort((a,b)=>a.from<b.from?-1:1)[0]||null; }
 function vatCalc(rows, month){
-  const pc=currentPcts(month+'-28'), main=mainOwner(), t={};
+  const pc=vatPcts(month), main=mainOwner(), t={};
   OWNERS.forEach(o=>t[o.id]={out:0,in:0,netOut:0,netIn:0});
   const total={out:0,in:0,netOut:0,netIn:0}; let unassigned=0, unassignedVat=0;
-  const add=(x,r,k)=>{ x[r.dir]+=r.vat*k; x[r.dir==='out'?'netOut':'netIn']+=r.net*k; };
+  const add=(x,r,k)=>{ x[r.dir]+=(r.dir==='in'?r.vat-(r.ndVat||0):r.vat)*k; x[r.dir==='out'?'netOut':'netIn']+=r.net*k; };
   rows.forEach(r=>{
     add(total,r,1);
     if(!r.assign){ unassigned++; unassignedVat+=r.vat; return; }
@@ -9685,7 +9696,7 @@ function renderVatRegistry(){
   const tr=({r,i})=>`<tr style="${r.assign?`box-shadow:inset 4px 0 0 ${vatColor(r.assign)};`:''}"><td>${fmt(r.date)}</td><td>${r.dir==='out'?'<span class="tag green">продажа</span>':'<span class="tag blue">покупка</span>'}</td>
     <td>${escapeHtml(r.name)}<div style="font-size:10.5px;color:var(--text3);">СТИР ${escapeHtml(r.stir)} · № ${escapeHtml(r.num)}</div></td>
     <td style="text-align:right;font-family:var(--mono);">${fmtN(r.net)}</td><td style="text-align:right;font-family:var(--mono);font-weight:600;${r.vat?'':'color:var(--text3);font-weight:400;'}">${r.vat?fmtN(r.vat):'0'}</td>
-    <td style="white-space:nowrap;">${btns(r,i)}${r.auto?`<div style="font-size:10.5px;color:var(--text3);">${escapeHtml(r.auto)}</div>`:''}</td></tr>`;
+    <td style="white-space:nowrap;">${btns(r,i)}${r.dir==='in'&&(!done||r.asset)?` <button class="btn xs" ${done?'disabled':`onclick="vatToggleAsset(${i})"`} title="Основное средство (техника): в прибыль не идёт расходом сразу — амортизация" style="${r.asset?'background:#475569;color:#fff;':'color:var(--text3);'}">🏗 ОС</button>`:''}${r.ndVat?`<div style="font-size:10.5px;color:var(--red);">НДС не к зачёту: ${fmtN(r.ndVat)}</div>`:''}${r.auto?`<div style="font-size:10.5px;color:var(--text3);">${escapeHtml(r.auto)}</div>`:''}</td></tr>`;
   const sec=(title,l)=>l.length?`<tr style="background:var(--surface2);"><td colspan="6" style="font-weight:600;">${title} (${l.length})</td></tr>`+l.map(tr).join(''):'';
   const mmNet=c.total.out-c.total.in;
   const cell=v=>`<td style="text-align:right">${v?fmtN(v):'—'}</td>`;
@@ -9719,6 +9730,7 @@ function vatLoadFile(event){
       rows.forEach(r=>{
         const o=old.find(x=>x.dir===r.dir&&x.stir===r.stir&&x.num===r.num&&x.date===r.date);
         if(o&&o.assign){ r.assign=o.assign; r.auto=o.auto||''; } else Object.assign(r, vatAutoAssign(r));
+        if(o&&o.asset) r.asset=true;
       });
       const bad=rows.filter(r=>r.date&&r.date.slice(0,7)!==month).length;
       VAT_MONTH={...(saved||{}), month, rows, status:'draft', file_name:file.name}; VAT_DIRTY=true;
@@ -9728,6 +9740,7 @@ function vatLoadFile(event){
   };
   reader.readAsArrayBuffer(file);
 }
+function vatToggleAsset(i){ const r=VAT_MONTH.rows[i]; r.asset=!r.asset; VAT_DIRTY=true; renderVatRegistry(); }
 function vatSetAssign(i, val){
   const r=VAT_MONTH.rows[i]; r.assign=val; r.auto=''; VAT_DIRTY=true;
   // та же фирма в других ещё не размеченных строках — так же
@@ -9763,6 +9776,75 @@ async function vatDeleteDraft(){
   const res=await sbClient.from('mm_vat_months').delete().eq('id',M.id);
   if(res.error){ alert('Не удалось удалить: '+res.error.message); return; }
   VAT_MONTHS=VAT_MONTHS.filter(v=>v.id!==M.id); VAT_MONTH=null; VAT_DIRTY=false; renderVatRegistry();
+}
+// ---- Предварительная прибыль по собственникам (из реестров НДС) ----
+// Прибыль = продажи без НДС − покупки без НДС (кроме основных средств) − НДС, не принятый к зачёту
+//           − зарплата и ЕСП (по окладам сотрудников, за чей счёт — как в отчёте НДФЛ/ЕСП).
+// НДС в прибыль не входит. Основные средства (техника) — не расход сразу, амортизацию считает бухгалтер.
+// Расходы без счёт-фактур (наличные) налоговая не принимает — здесь не учитываются.
+// Это ориентир для объяснения; фактический налог на прибыль Исмат вводит после отчёта бухгалтера.
+let PROFIT_YEAR='';
+function profitRate(){ return Number((SHARES.profitTax||{}).rate)||15; }
+function profitCalc(year){
+  const months=VAT_MONTHS.filter(m=>m.month.slice(0,4)===year).sort((a,b)=>a.month<b.month?-1:1);
+  const payBy={}; payrollCalc().rows.filter(x=>x.payer&&x.salary>0).forEach(x=>{ payBy[x.payer.ownerId]=(payBy[x.payer.ownerId]||0)+x.salary+x.esp; });
+  const F=['sales','buy','ndVat','pay','profit'], tot={}, assets=[];
+  OWNERS.forEach(o=>{ tot[o.id]={}; F.forEach(f=>tot[o.id][f]=0); });
+  const rows=months.map(m=>{
+    const pc=vatPcts(m.month), by={}; let unassigned=0;
+    OWNERS.forEach(o=>by[o.id]={sales:0,buy:0,ndVat:0,pay:payBy[o.id]||0});
+    (m.rows||[]).forEach(r=>{
+      if(!r.assign){ unassigned++; return; }
+      const parts=r.assign==='shared'?OWNERS.map(o=>[o.id,(pc?(pc.p[o.id]||0):(o.isMain?100:0))/100]):[[r.assign,1]];
+      if(r.dir==='in'&&r.asset){ assets.push({...r, month:m.month}); return; }
+      parts.forEach(([id,k])=>{ const x=by[id]; if(!x||!k) return;
+        if(r.dir==='out') x.sales+=r.net*k; else { x.buy+=r.net*k; x.ndVat+=(r.ndVat||0)*k; } });
+    });
+    OWNERS.forEach(o=>{ const x=by[o.id]; x.profit=x.sales-x.buy-x.ndVat-x.pay; F.forEach(f=>tot[o.id][f]+=x[f]); });
+    return {month:m.month, by, unassigned, status:m.status};
+  });
+  return {rows, tot, assets, payBy};
+}
+async function openProfitReport(){
+  const res=await sbClient.from('mm_vat_months').select('*').order('month');
+  if(res.error){ alert('Не удалось загрузить: '+res.error.message); return; }
+  VAT_MONTHS=res.data||[];
+  if(!PROFIT_YEAR){ const last=VAT_MONTHS[VAT_MONTHS.length-1]; PROFIT_YEAR=(last?last.month:todayStr).slice(0,4); }
+  renderProfitReport(); openModal('modal-profit');
+}
+function profitSetYear(y){ PROFIT_YEAR=y; renderProfitReport(); }
+async function profitSetRate(v){
+  const n=Number(String(v).replace(',','.')); if(!(n>0&&n<100)){ alert('Ставка — число от 0 до 100'); return; }
+  SHARES.profitTax={...(SHARES.profitTax||{}), rate:n}; await saveCompanySettings(); renderProfitReport();
+}
+function renderProfitReport(){
+  const body=document.getElementById('profit-body'); if(!body) return;
+  const years=[...new Set(VAT_MONTHS.map(m=>m.month.slice(0,4)).concat([todayStr.slice(0,4)]))].sort();
+  const c=profitCalc(PROFIT_YEAR), rate=profitRate(), main=mainOwner();
+  const num=v=>`<td style="text-align:right;font-family:var(--mono);">${v?fmtN(v):'—'}</td>`;
+  const prof=v=>`<td style="text-align:right;font-family:var(--mono);font-weight:700;color:${v<0?'var(--red)':'var(--green)'};">${fmtN(v)}</td>`;
+  const dot=id=>`<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${vatColor(id)};margin-right:5px;"></span>`;
+  const all={sales:0,buy:0,ndVat:0,pay:0,profit:0}; OWNERS.forEach(o=>Object.keys(all).forEach(f=>all[f]+=c.tot[o.id][f]));
+  const unas=c.rows.reduce((s,r)=>s+r.unassigned,0);
+  const head=`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+    ${years.map(y=>`<button class="btn xs ${y===PROFIT_YEAR?'primary':''}" onclick="profitSetYear('${y}')">${y}</button>`).join('')}
+    <span style="margin-left:auto;font-size:12px;">Ставка налога на прибыль: <input type="text" value="${rate}" style="width:46px;padding:3px;text-align:center;" onchange="profitSetRate(this.value)"> %</span></div>`;
+  if(!c.rows.length){ body.innerHTML=head+`<div class="info-box">За ${PROFIT_YEAR} год реестры НДС не загружены. Загрузите их в «🧾 НДС по реестру».</div>`; return; }
+  const warn=(unas?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">В реестрах не размечено ${unas} счёт-фактур — прибыль неполная.</span></div>`:'')+
+    (!Object.keys(c.payBy).length?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Оклады сотрудников не заполнены — зарплата и ЕСП в расходы не попали.</span></div>`:'');
+  const summary=`<table class="tbl" style="font-size:12.5px;margin-bottom:12px;"><thead><tr><th>Собственник — за ${c.rows.length} мес. ${PROFIT_YEAR}</th><th style="text-align:right">Продажи без НДС</th><th style="text-align:right">Покупки без НДС</th><th style="text-align:right" title="НДС, который ГНИ не приняла к зачёту — становится расходом">НДС не к зачёту</th><th style="text-align:right">Зарплата + ЕСП</th><th style="text-align:right">Прибыль</th><th style="text-align:right">Налог ${rate}% (ориентир)</th></tr></thead><tbody>
+    ${OWNERS.map(o=>{ const t=c.tot[o.id]; return `<tr><td>${dot(o.id)}${escapeHtml(o.name)}${o.isMain?' ⭐':''}</td>${num(t.sales)}${num(t.buy)}${num(t.ndVat)}${num(t.pay)}${prof(t.profit)}
+      <td style="text-align:right;font-family:var(--mono);">${fmtN(t.profit*rate/100)}${t.profit<0?'<div style="font-size:10.5px;color:var(--text3);">убыток уменьшает налог ММ</div>':''}</td></tr>`; }).join('')}
+    <tr style="background:var(--surface2);font-weight:600;"><td>ММ в целом</td>${num(all.sales)}${num(all.buy)}${num(all.ndVat)}${num(all.pay)}${prof(all.profit)}<td style="text-align:right;font-family:var(--mono);">${fmtN(Math.max(0,all.profit)*rate/100)}</td></tr></tbody></table>`;
+  const monthly=`<div style="font-weight:600;margin:4px 0 6px;">По месяцам — прибыль</div>
+    <table class="tbl" style="font-size:12px;margin-bottom:12px;"><thead><tr><th>Месяц</th>${OWNERS.map(o=>`<th style="text-align:right">${dot(o.id)}${escapeHtml(o.name.split(' ')[0])}</th>`).join('')}<th style="text-align:right">ММ</th></tr></thead><tbody>
+    ${c.rows.map(r=>`<tr><td>${vatMonthLabel(r.month)}${r.unassigned?` <span class="tag amber" title="не размечено">${r.unassigned}</span>`:''}</td>${OWNERS.map(o=>prof(r.by[o.id].profit)).join('')}${prof(OWNERS.reduce((s,o)=>s+r.by[o.id].profit,0))}</tr>`).join('')}</tbody></table>`;
+  const assets=c.assets.length?`<div style="font-weight:600;margin:4px 0 6px;">Основные средства — не в расходах (амортизацию считает бухгалтер)</div>
+    <table class="tbl" style="font-size:12px;margin-bottom:12px;"><tbody>${c.assets.map(a=>`<tr><td>${vatMonthLabel(a.month)}</td><td>${escapeHtml(a.name)}</td><td>${a.assign==='shared'?'Общая':escapeHtml(ownerName(a.assign))}</td>${num(a.net)}</tr>`).join('')}</tbody></table>`:'';
+  body.innerHTML=head+warn+summary+monthly+assets+`<div style="font-size:11.5px;color:var(--text3);line-height:1.5;">
+    <b>Как считается:</b> продажи без НДС − покупки без НДС − НДС, не принятый к зачёту − зарплата и ЕСП (по текущим окладам, за чей счёт — как в отчёте «НДФЛ и ЕСП»). «Общие» счёт-фактуры делятся по %. НДС в прибыль не входит. Сам налог на прибыль — не расход.<br>
+    <b>Не учтено:</b> амортизация основных средств; расходы без счёт-фактур (наличные — налоговая их не принимает); аренда по договорам с физлицами.<br>
+    Это ориентир, чтобы объяснить каждому его налог. Фактический налог на прибыль — по отчёту бухгалтера.</div>`;
 }
 // ---- Подсказки «чьи деньги» (шаг 6б) ----
 // Возвращает {parts:[{owner_id, amount}], why, sure} или null. Ничего не размечает само —
