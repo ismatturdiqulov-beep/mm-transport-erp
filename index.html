@@ -9850,10 +9850,17 @@ function renderProfitReport(){
   const monthly=`<div style="font-weight:600;margin:4px 0 6px;">По месяцам и кварталам — прибыль</div>
     <table class="tbl" style="font-size:12px;margin-bottom:12px;"><thead><tr><th>Месяц</th>${PE.map(o=>`<th style="text-align:right">${dot(o.id)}${escapeHtml(o.short)}</th>`).join('')}<th style="text-align:right">ММ</th></tr></thead><tbody>
     ${[1,2,3,4].map(q=>{ const rs=cy.rows.filter(r=>profitQ(r.month)===q); if(!rs.length) return '';
+      // нарастающим итогом с начала года: налог за квартал = налог с начала года − налог по прошлый квартал
+      const sumTo=(id,qq)=>cy.rows.filter(r=>profitQ(r.month)<=qq).reduce((s,r)=>s+r.by[id].profit,0);
       const qp=id=>rs.reduce((s,r)=>s+r.by[id].profit,0), qa=PE.reduce((s,o)=>s+qp(o.id),0);
+      const cum=id=>sumTo(id,q), cumA=PE.reduce((s,o)=>s+cum(o.id),0), prevA=PE.reduce((s,o)=>s+sumTo(o.id,q-1),0);
+      const mmTax=Math.max(0,cumA)*rate/100, mmDue=mmTax-Math.max(0,prevA)*rate/100;
+      const small=(v,b)=>`<td style="text-align:right;font-family:var(--mono);font-size:11.5px;${b?'font-weight:700;':''}">${fmtN(v)}</td>`;
       return rs.map(r=>`<tr><td>${vatMonthLabel(r.month)}${r.unassigned?` <span class="tag amber" title="не размечено">${r.unassigned}</span>`:''}</td>${PE.map(o=>prof(r.by[o.id].profit)).join('')}${prof(PE.reduce((s,o)=>s+r.by[o.id].profit,0))}</tr>`).join('')+
         `<tr style="background:var(--surface2);font-weight:600;"><td>Итого ${q} кв.${rs.length<3?' <span style="font-weight:400;font-size:11px;color:var(--amber);">('+rs.length+' из 3 мес.)</span>':''}</td>${PE.map(o=>prof(qp(o.id))).join('')}${prof(qa)}</tr>`+
-        `<tr style="background:var(--surface2);"><td style="font-size:11.5px;">налог ${rate}% за ${q} кв.</td>${PE.map(o=>`<td style="text-align:right;font-family:var(--mono);font-size:11.5px;">${fmtN(qp(o.id)*rate/100)}</td>`).join('')}<td style="text-align:right;font-family:var(--mono);font-size:11.5px;font-weight:600;">${fmtN(Math.max(0,qa)*rate/100)}</td></tr>`; }).join('')}</tbody></table>`;
+        `<tr style="background:var(--surface2);"><td style="font-size:11.5px;">прибыль с начала года</td>${PE.map(o=>small(cum(o.id))).join('')}${small(cumA)}</tr>`+
+        `<tr style="background:var(--surface2);"><td style="font-size:11.5px;">налог ${rate}% с начала года</td>${PE.map(o=>small(cum(o.id)*rate/100)).join('')}${small(mmTax)}</tr>`+
+        `<tr style="background:var(--surface2);"><td style="font-size:11.5px;font-weight:600;">к уплате за ${q} кв.<div style="font-weight:400;font-size:10.5px;color:var(--text3);">с начала года − уже за прошлые кв.</div></td>${PE.map(o=>small(qp(o.id)*rate/100,true)).join('')}${small(mmDue,true)}</tr>`; }).join('')}</tbody></table>`;
   const assets=c.assets.length?`<div style="font-weight:600;margin:4px 0 6px;">Основные средства — не в расходах (амортизацию считает бухгалтер)</div>
     <table class="tbl" style="font-size:12px;margin-bottom:12px;"><tbody>${c.assets.map(a=>`<tr><td>${vatMonthLabel(a.month)}</td><td>${escapeHtml(a.name)}</td><td>${escapeHtml(vatAssignName(a.assign))}</td>${num(a.net)}</tr>`).join('')}</tbody></table>`:'';
   body.innerHTML=head+warn+summary+monthly+assets+`<div style="font-size:11.5px;color:var(--text3);line-height:1.5;">
