@@ -56,6 +56,8 @@ There is no build step, no test suite, and no linter — it's a static HTML file
 Converts an `export-localstorage.js` JSON snapshot into a single `.sql` file of INSERTs matching the current migrations. Zero npm dependencies (`node:fs`/`node:crypto` only). Not idempotent — every run mints fresh UUIDs and a new `companies` row; re-running against the same database duplicates everything (fine for a one-time real cutover, but `truncate ... cascade` the tables first when re-running against a test project — see gotcha below). Keep this file in sync with the migrations: if you add a column in a new migration, add it here too, or a future real-data migration will silently drop that field.
 
 ### Verification pattern used throughout (follow it for new module conversions)
+**Always also scan for duplicate top-level function names** after editing (all inline scripts share one global scope; a later `function foo` silently replaces an earlier one — on 2026-12-04 a new depreciation helper `monthsBetween` replaced the plan-billing one and broke the whole dashboard). Prefix new helpers with their module (`depr…`, `vat…`).
+
 For every write-side conversion: (1) edit the JS function to call `sbClient.from(...)`, (2) check syntax by extracting the inline `<script>` block and running `node --check` on it, (3) simulate the *exact* insert/update/delete via `curl` against the PostgREST REST API using the anon key + a real user's JWT (obtained via `POST /auth/v1/token?grant_type=password`) — this exercises the same RLS-gated path the browser takes, catching schema/RLS mismatches before the user ever sees them, (4) only then ask the user to test in their actual browser (there is no way to drive a real browser from this environment).
 
 ## Known environment gotchas

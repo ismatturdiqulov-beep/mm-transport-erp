@@ -9852,11 +9852,11 @@ function deprAssets(){
     return {t, price, cap, fromRes, rate, start, monthly, ownerId:ob?ob.o.id:mainOwner().id, ok:!!(cap&&start&&monthly>0)};
   });
 }
-function monthsBetween(a,b){ return (+b.slice(0,4)-+a.slice(0,4))*12+(+b.slice(5,7)-+a.slice(5,7)); }
+function deprMonthsDiff(a,b){ return (+b.slice(0,4)-+a.slice(0,4))*12+(+b.slice(5,7)-+a.slice(5,7)); }
 // амортизация одного актива за месяц m ('YYYY-MM')
 function deprForMonth(a, m){
   if(!a.ok||m<a.start) return 0;
-  const before=a.monthly*monthsBetween(a.start, m);
+  const before=a.monthly*deprMonthsDiff(a.start, m);
   return Math.max(0, Math.min(a.monthly, a.cap-before));
 }
 async function profitSetDeprRate(v){
@@ -9942,7 +9942,7 @@ function renderProfitReport(){
   const deprList=DA.length?`<details style="margin-bottom:12px;"><summary style="font-weight:600;cursor:pointer;">Амортизация транспорта ММ (${DA.filter(a=>a.ok).length} из ${DA.length} считаются)</summary>
     <table class="tbl" style="font-size:12px;margin-top:6px;"><thead><tr><th>Машина</th><th>Чья</th><th style="text-align:right">Стоимость / остаток</th><th>Считается с</th><th style="text-align:right">Норма</th><th style="text-align:right">В месяц</th><th style="text-align:right">За период</th><th style="text-align:right">Остаток на конец периода</th></tr></thead><tbody>
     ${DA.slice().sort((a,b)=>(a.t.callsign||'').localeCompare(b.t.callsign||'')).map(a=>{ const per=pM.reduce((s,m)=>s+deprForMonth(a,m),0), last=pM[pM.length-1];
-      const left=a.ok&&last?Math.max(0,a.cap-a.monthly*Math.max(0,monthsBetween(a.start,last)+1)):null;
+      const left=a.ok&&last?Math.max(0,a.cap-a.monthly*Math.max(0,deprMonthsDiff(a.start,last)+1)):null;
       return `<tr style="${a.ok?'':'color:var(--text3);'}"><td>${escapeHtml(a.t.callsign||'')} <span style="font-size:11px;color:var(--text3);">${escapeHtml(a.t.plate||'')} · ${escapeHtml(a.t.type||'')}</span></td><td>${dot(a.ownerId)}${escapeHtml(ownerName(a.ownerId).split(' ')[0])}</td>
         <td style="text-align:right">${a.cap?fmtN(a.cap)+(a.fromRes?'<div style="font-size:10.5px;color:var(--text3);">остаток на '+fmt(a.t.deprResidualDate)+'</div>':''):'<span style="color:var(--amber)">нет</span>'}</td><td>${a.start?vatMonthLabel(a.start):'<span style="color:var(--amber)">нет даты</span>'}</td><td style="text-align:right">${Number(a.t.deprMonthly)?'<span title="по ведомости">ведом.</span>':(a.rate?a.rate+'%':'—')}</td>
         <td style="text-align:right">${a.ok?fmtN(a.monthly):'—'}</td><td style="text-align:right;font-weight:600;">${per?fmtN(per):'—'}</td><td style="text-align:right">${left!=null?fmtN(left):'—'}</td></tr>`; }).join('')}
