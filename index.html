@@ -9791,15 +9791,40 @@ let PROFIT_YEAR='', PROFIT_Q=0;   // 0 — весь год, 1..4 — кварт�
 const profitQ=m=>Math.ceil(+m.slice(5,7)/3);
 function profitRate(){ return Number((SHARES.profitTax||{}).rate)||15; }
 function profitEntities(){ const out=[]; OWNERS.forEach(o=>{ out.push({id:o.id, name:o.isMain?o.name.split(' ')[0]+' — ММ':o.name, short:o.name.split(' ')[0], isMain:o.isMain}); if(o.isMain) out.push({id:'angren', name:o.name.split(' ')[0]+' — Ангрен Каолин', short:'Ангрен'}); }); return out; }
+// ---- Амортизация собственного транспорта (owner='ММ') для прибыли ----
+// Источник — карточка Транспорта: «Балансовая стоимость» (purchasePrice) и «Дата постановки на баланс».
+// В месяц = стоимость × норма % годовых ÷ 12, со следующего месяца после постановки на баланс,
+// пока стоимость не списана полностью. Чья — по ответственному лицу машины (как подсказка «чьи деньги»).
+// Норма — shares.depr.rate (от бухгалтера), можно отдельно по типу: shares.depr.byType {Тягач: %, ...}.
+function deprRate(t){ const d=SHARES.depr||{}; const v=(d.byType||{})[t.type]; return Number(v!=null&&v!==''?v:d.rate)||0; }
+function deprAssets(){
+  return TRANSPORT.filter(t=>t.owner==='ММ'&&t.contractStatus!=='sold').map(t=>{
+    const ob=ownerByTruck(t.id), price=Number(t.purchasePrice)||0, rate=deprRate(t);
+    let start=''; if(t.balanceDate){ const d=new Date(t.balanceDate+'T00:00:00'); const n=new Date(d.getFullYear(), d.getMonth()+1, 1); start=n.getFullYear()+'-'+String(n.getMonth()+1).padStart(2,'0'); }
+    return {t, price, rate, start, monthly:price*rate/100/12, ownerId:ob?ob.o.id:mainOwner().id, ok:!!(price&&start&&rate)};
+  });
+}
+function monthsBetween(a,b){ return (+b.slice(0,4)-+a.slice(0,4))*12+(+b.slice(5,7)-+a.slice(5,7)); }
+// амортизация одного актива за месяц m ('YYYY-MM')
+function deprForMonth(a, m){
+  if(!a.ok||m<a.start) return 0;
+  const before=a.monthly*monthsBetween(a.start, m);
+  return Math.max(0, Math.min(a.monthly, a.price-before));
+}
+async function profitSetDeprRate(v){
+  const n=Number(String(v).replace(',','.')); if(!(n>=0&&n<=100)){ alert('Норма — число от 0 до 100'); return; }
+  SHARES.depr={...(SHARES.depr||{}), rate:n}; await saveCompanySettings(); renderProfitReport();
+}
 function profitCalc(year, q){
   const PE=profitEntities();
   const months=VAT_MONTHS.filter(m=>m.month.slice(0,4)===year&&(!q||profitQ(m.month)===q)).sort((a,b)=>a.month<b.month?-1:1);
   const payBy={}; payrollCalc().rows.filter(x=>x.payer&&x.salary>0).forEach(x=>{ payBy[x.payer.ownerId]=(payBy[x.payer.ownerId]||0)+x.salary+x.esp; });
-  const F=['sales','buy','ndVat','pay','profit'], tot={}, assets=[];
+  const F=['sales','buy','ndVat','pay','depr','profit'], tot={}, assets=[], DA=deprAssets();
   PE.forEach(o=>{ tot[o.id]={}; F.forEach(f=>tot[o.id][f]=0); });
   const rows=months.map(m=>{
     const pc=vatPcts(m.month), by={}; let unassigned=0;
-    PE.forEach(o=>by[o.id]={sales:0,buy:0,ndVat:0,pay:payBy[o.id]||0});
+    PE.forEach(o=>by[o.id]={sales:0,buy:0,ndVat:0,pay:payBy[o.id]||0,depr:0});
+    DA.forEach(a=>{ const v=deprForMonth(a, m.month); if(v&&by[a.ownerId]) by[a.ownerId].depr+=v; });
     vatNormRows((m.rows||[]).map(r=>({...r}))).forEach(r=>{
       if(!r.assign){ unassigned++; return; }
       const parts=r.assign==='shared'?OWNERS.map(o=>[o.id,(pc?(pc.p[o.id]||0):(o.isMain?100:0))/100]):[[r.assign,1]];
@@ -9807,10 +9832,10 @@ function profitCalc(year, q){
       parts.forEach(([id,k])=>{ const x=by[id]; if(!x||!k) return;
         if(r.dir==='out') x.sales+=r.net*k; else { x.buy+=r.net*k; x.ndVat+=(r.ndVat||0)*k; } });
     });
-    PE.forEach(o=>{ const x=by[o.id]; x.profit=x.sales-x.buy-x.ndVat-x.pay; F.forEach(f=>tot[o.id][f]+=x[f]); });
+    PE.forEach(o=>{ const x=by[o.id]; x.profit=x.sales-x.buy-x.ndVat-x.pay-x.depr; F.forEach(f=>tot[o.id][f]+=x[f]); });
     return {month:m.month, by, unassigned, status:m.status};
   });
-  return {rows, tot, assets, payBy};
+  return {rows, tot, assets, payBy, DA};
 }
 async function openProfitReport(){
   const res=await sbClient.from('mm_vat_months').select('*').order('month');
@@ -9834,19 +9859,19 @@ function renderProfitReport(){
   const num=v=>`<td style="text-align:right;font-family:var(--mono);">${v?fmtN(v):'—'}</td>`;
   const prof=v=>`<td style="text-align:right;font-family:var(--mono);font-weight:700;color:${v<0?'var(--red)':'var(--green)'};">${fmtN(v)}</td>`;
   const dot=id=>`<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${vatColor(id)};margin-right:5px;"></span>`;
-  const all={sales:0,buy:0,ndVat:0,pay:0,profit:0}; PE.forEach(o=>Object.keys(all).forEach(f=>all[f]+=c.tot[o.id][f]));
+  const all={sales:0,buy:0,ndVat:0,pay:0,depr:0,profit:0}; PE.forEach(o=>Object.keys(all).forEach(f=>all[f]+=c.tot[o.id][f]));
   const unas=c.rows.reduce((s,r)=>s+r.unassigned,0);
   const head=`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
     ${years.map(y=>`<button class="btn xs ${y===PROFIT_YEAR?'primary':''}" onclick="profitSetYear('${y}')">${y}</button>`).join('')}
     <span style="width:10px;"></span>${[0,1,2,3,4].map(q=>`<button class="btn xs ${q===PROFIT_Q?'primary':''}" onclick="profitSetQ(${q})">${q?q+' кв.':'весь год'}</button>`).join('')}
-    <span style="margin-left:auto;font-size:12px;">Ставка налога на прибыль: <input type="text" value="${rate}" style="width:46px;padding:3px;text-align:center;" onchange="profitSetRate(this.value)"> %</span></div>`;
+    <span style="margin-left:auto;font-size:12px;">Амортизация: <input type="text" value="${(SHARES.depr||{}).rate??''}" placeholder="?" style="width:46px;padding:3px;text-align:center;" onchange="profitSetDeprRate(this.value)" title="Годовая норма амортизации транспорта, % — от бухгалтера"> % в год &nbsp;·&nbsp; Ставка налога на прибыль: <input type="text" value="${rate}" style="width:46px;padding:3px;text-align:center;" onchange="profitSetRate(this.value)"> %</span></div>`;
   if(!c.rows.length){ body.innerHTML=head+`<div class="info-box">За ${PROFIT_YEAR} год реестры НДС не загружены. Загрузите их в «🧾 НДС по реестру».</div>`; return; }
   const warn=(unas?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">В реестрах не размечено ${unas} счёт-фактур — прибыль неполная.</span></div>`:'')+
     (!Object.keys(c.payBy).length?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Оклады сотрудников не заполнены — зарплата и ЕСП в расходы не попали.</span></div>`:'');
-  const summary=`<table class="tbl" style="font-size:12.5px;margin-bottom:12px;"><thead><tr><th>Собственник — ${period}${c.rows.length<(PROFIT_Q?3:12)?` <span style="font-weight:400;color:var(--amber);">(загружено ${c.rows.length} мес.)</span>`:''}</th><th style="text-align:right">Продажи без НДС</th><th style="text-align:right">Покупки без НДС</th><th style="text-align:right" title="НДС, который ГНИ не приняла к зачёту — становится расходом">НДС не к зачёту</th><th style="text-align:right">Зарплата + ЕСП</th><th style="text-align:right">Прибыль</th><th style="text-align:right">Налог ${rate}% (ориентир)</th></tr></thead><tbody>
-    ${PE.map(o=>{ const t=c.tot[o.id]; return `<tr><td>${dot(o.id)}${escapeHtml(o.name)}${o.isMain?' ⭐':''}</td>${num(t.sales)}${num(t.buy)}${num(t.ndVat)}${num(t.pay)}${prof(t.profit)}
+  const summary=`<table class="tbl" style="font-size:12.5px;margin-bottom:12px;"><thead><tr><th>Собственник — ${period}${c.rows.length<(PROFIT_Q?3:12)?` <span style="font-weight:400;color:var(--amber);">(загружено ${c.rows.length} мес.)</span>`:''}</th><th style="text-align:right">Продажи без НДС</th><th style="text-align:right">Покупки без НДС</th><th style="text-align:right" title="НДС, который ГНИ не приняла к зачёту — становится расходом">НДС не к зачёту</th><th style="text-align:right">Зарплата + ЕСП</th><th style="text-align:right">Амортизация</th><th style="text-align:right">Прибыль</th><th style="text-align:right">Налог ${rate}% (ориентир)</th></tr></thead><tbody>
+    ${PE.map(o=>{ const t=c.tot[o.id]; return `<tr><td>${dot(o.id)}${escapeHtml(o.name)}${o.isMain?' ⭐':''}</td>${num(t.sales)}${num(t.buy)}${num(t.ndVat)}${num(t.pay)}${num(t.depr)}${prof(t.profit)}
       <td style="text-align:right;font-family:var(--mono);">${fmtN(t.profit*rate/100)}${t.profit<0?'<div style="font-size:10.5px;color:var(--text3);">убыток уменьшает налог ММ</div>':''}</td></tr>`; }).join('')}
-    <tr style="background:var(--surface2);font-weight:600;"><td>ММ в целом</td>${num(all.sales)}${num(all.buy)}${num(all.ndVat)}${num(all.pay)}${prof(all.profit)}<td style="text-align:right;font-family:var(--mono);">${fmtN(Math.max(0,all.profit)*rate/100)}</td></tr></tbody></table>`;
+    <tr style="background:var(--surface2);font-weight:600;"><td>ММ в целом</td>${num(all.sales)}${num(all.buy)}${num(all.ndVat)}${num(all.pay)}${num(all.depr)}${prof(all.profit)}<td style="text-align:right;font-family:var(--mono);">${fmtN(Math.max(0,all.profit)*rate/100)}</td></tr></tbody></table>`;
   const monthly=`<div style="font-weight:600;margin:4px 0 6px;">По месяцам и кварталам — прибыль</div>
     <table class="tbl" style="font-size:12px;margin-bottom:12px;"><thead><tr><th>Месяц</th>${PE.map(o=>`<th style="text-align:right">${dot(o.id)}${escapeHtml(o.short)}</th>`).join('')}<th style="text-align:right">ММ</th></tr></thead><tbody>
     ${[1,2,3,4].map(q=>{ const rs=cy.rows.filter(r=>profitQ(r.month)===q); if(!rs.length) return '';
@@ -9861,11 +9886,24 @@ function renderProfitReport(){
         `<tr style="background:var(--surface2);"><td style="font-size:11.5px;">прибыль с начала года</td>${PE.map(o=>small(cum(o.id))).join('')}${small(cumA)}</tr>`+
         `<tr style="background:var(--surface2);"><td style="font-size:11.5px;">налог ${rate}% с начала года</td>${PE.map(o=>small(cum(o.id)*rate/100)).join('')}${small(mmTax)}</tr>`+
         `<tr style="background:var(--surface2);"><td style="font-size:11.5px;font-weight:600;">к уплате за ${q} кв.<div style="font-weight:400;font-size:10.5px;color:var(--text3);">с начала года − уже за прошлые кв.</div></td>${PE.map(o=>small(qp(o.id)*rate/100,true)).join('')}${small(mmDue,true)}</tr>`; }).join('')}</tbody></table>`;
-  const assets=c.assets.length?`<div style="font-weight:600;margin:4px 0 6px;">Основные средства — не в расходах (амортизацию считает бухгалтер)</div>
+  // амортизация: список машин ММ и чего не хватает
+  const yM=cy.rows.map(r=>r.month), pM=c.rows.map(r=>r.month);
+  const DA=c.DA, noData=DA.filter(a=>!a.price||!a.start), noRate=!(SHARES.depr||{}).rate&&!Object.keys((SHARES.depr||{}).byType||{}).length;
+  const deprWarn=(noRate&&DA.length?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Норма амортизации не задана (вверху справа, % в год — у бухгалтера) — амортизация не учтена.</span></div>`:'')+
+    (noData.length?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Транспорт ММ без балансовой стоимости или даты постановки на баланс: <b>${noData.length}</b> из ${DA.length} — их амортизация не учтена. Заполните в карточке Транспорта (по ведомости бухгалтера).</span></div>`:'');
+  const deprList=DA.length?`<details style="margin-bottom:12px;"><summary style="font-weight:600;cursor:pointer;">Амортизация транспорта ММ (${DA.filter(a=>a.ok).length} из ${DA.length} считаются)</summary>
+    <table class="tbl" style="font-size:12px;margin-top:6px;"><thead><tr><th>Машина</th><th>Чья</th><th style="text-align:right">Балансовая стоимость</th><th>На балансе с</th><th style="text-align:right">Норма</th><th style="text-align:right">В месяц</th><th style="text-align:right">За период</th><th style="text-align:right">Остаток на конец периода</th></tr></thead><tbody>
+    ${DA.slice().sort((a,b)=>(a.t.callsign||'').localeCompare(b.t.callsign||'')).map(a=>{ const per=pM.reduce((s,m)=>s+deprForMonth(a,m),0), last=pM[pM.length-1];
+      const left=a.ok&&last?Math.max(0,a.price-a.monthly*Math.max(0,monthsBetween(a.start,last)+1)):null;
+      return `<tr style="${a.ok?'':'color:var(--text3);'}"><td>${escapeHtml(a.t.callsign||'')} <span style="font-size:11px;color:var(--text3);">${escapeHtml(a.t.plate||'')} · ${escapeHtml(a.t.type||'')}</span></td><td>${dot(a.ownerId)}${escapeHtml(ownerName(a.ownerId).split(' ')[0])}</td>
+        <td style="text-align:right">${a.price?fmtN(a.price):'<span style="color:var(--amber)">нет</span>'}</td><td>${a.t.balanceDate?fmt(a.t.balanceDate):'<span style="color:var(--amber)">нет</span>'}</td><td style="text-align:right">${a.rate?a.rate+'%':'—'}</td>
+        <td style="text-align:right">${a.ok?fmtN(a.monthly):'—'}</td><td style="text-align:right;font-weight:600;">${per?fmtN(per):'—'}</td><td style="text-align:right">${left!=null?fmtN(left):'—'}</td></tr>`; }).join('')}
+    </tbody></table></details>`:'';
+  const assets=c.assets.length?`<div style="font-weight:600;margin:4px 0 6px;">Покупки, отмеченные «🏗 ОС», — не в расходах. Внесите их в карточку Транспорта (балансовая стоимость + дата) — тогда пойдут в амортизацию</div>
     <table class="tbl" style="font-size:12px;margin-bottom:12px;"><tbody>${c.assets.map(a=>`<tr><td>${vatMonthLabel(a.month)}</td><td>${escapeHtml(a.name)}</td><td>${escapeHtml(vatAssignName(a.assign))}</td>${num(a.net)}</tr>`).join('')}</tbody></table>`:'';
-  body.innerHTML=head+warn+summary+monthly+assets+`<div style="font-size:11.5px;color:var(--text3);line-height:1.5;">
-    <b>Как считается:</b> продажи без НДС − покупки без НДС − НДС, не принятый к зачёту − зарплата и ЕСП (по текущим окладам, за чей счёт — как в отчёте «НДФЛ и ЕСП»). «Общие» счёт-фактуры делятся по %. НДС в прибыль не входит. Сам налог на прибыль — не расход.<br>
-    <b>Не учтено:</b> амортизация основных средств; расходы без счёт-фактур (наличные — налоговая их не принимает); аренда по договорам с физлицами.<br>
+  body.innerHTML=head+warn+deprWarn+summary+monthly+deprList+assets+`<div style="font-size:11.5px;color:var(--text3);line-height:1.5;">
+    <b>Как считается:</b> продажи без НДС − покупки без НДС − НДС, не принятый к зачёту − зарплата и ЕСП (по текущим окладам, за чей счёт — как в отчёте «НДФЛ и ЕСП») − амортизация транспорта ММ (балансовая стоимость × норма ÷ 12, со следующего месяца после постановки на баланс; чья — по ответственному лицу машины). «Общие» счёт-фактуры делятся по %. НДС в прибыль не входит. Сам налог на прибыль — не расход.<br>
+    <b>Не учтено:</b> расходы без счёт-фактур (наличные — налоговая их не принимает); аренда по договорам с физлицами.<br>
     Это ориентир, чтобы объяснить каждому его налог. Фактический налог на прибыль — по отчёту бухгалтера.</div>`;
 }
 // ---- Подсказки «чьи деньги» (шаг 6б) ----
