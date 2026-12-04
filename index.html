@@ -623,6 +623,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
       <div style="display:flex;gap:8px;">
         <button class="btn primary" onclick="openModal('modal-new-tir')">+ Получить новый ТИР</button>
         <button class="btn" onclick="openModal('modal-asmaf-registry')">📋 Сдать в АСМАП (реестр)</button>
+        <button class="btn" onclick="openRegistryList('tir')" title="Сформированные реестры — распечатать копию">🗂 Реестры</button>
       </div>
     </div>
     <div class="filter-bar" style="justify-content:space-between;">
@@ -673,6 +674,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
       <div style="display:flex;gap:8px;">
         <button class="btn primary" onclick="openModal('modal-new-dozv')">+ Получить новый дозвол</button>
         <button class="btn" onclick="openModal('modal-mintrans-registry')">📋 Сдать в МИНТРАНС (реестр)</button>
+        <button class="btn" onclick="openRegistryList('doz')" title="Сформированные реестры — распечатать копию">🗂 Реестры</button>
       </div>
     </div>
     <div class="filter-bar" style="justify-content:space-between;">
@@ -2316,6 +2318,13 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- ASMAF REGISTRY -->
+<div class="overlay" id="modal-reglist">
+  <div class="modal">
+    <div class="modal-head"><h3 id="reglist-title">🗂 Реестры</h3><span class="modal-close" onclick="closeModal('modal-reglist')">×</span></div>
+    <div class="modal-body" id="reglist-body"></div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-reglist')">Закрыть</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-asmaf-registry">
   <div class="modal wide">
     <div class="modal-head"><h3>📋 Реестр ТИР для сдачи в АСМАП</h3><span class="modal-close" onclick="closeModal('modal-asmaf-registry')">×</span></div>
@@ -8559,7 +8568,17 @@ async function _generateAsmafRegistryImpl(){
   printAsmafRegistry(regNum, date, selected);
 }
 
-function printAsmafRegistry(num, date, tirs){
+// Печать документа без всплывающего окна (его блокирует браузер, если открыть после сохранения):
+// скрытый iframe → окно печати браузера (там же «Сохранить как PDF»).
+function printHtmlDoc(html){
+  const f=document.createElement('iframe');
+  f.style.cssText='position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
+  document.body.appendChild(f);
+  const d=f.contentWindow.document; d.open(); d.write(html); d.close();
+  setTimeout(()=>{ try{ f.contentWindow.focus(); f.contentWindow.print(); }catch(e){ alert('Не удалось открыть печать: '+e.message); } setTimeout(()=>f.remove(), 60000); }, 300);
+}
+function printAsmafRegistry(num, date, tirs){ printHtmlDoc(asmafRegistryHtml(num, date, tirs)); }
+function asmafRegistryHtml(num, date, tirs){
   const rows=tirs.map((t,i)=>`<tr>
     <td style="text-align:center">${i+1}</td>
     <td style="font-family:monospace;font-weight:bold">${t.num}</td>
@@ -8569,8 +8588,7 @@ function printAsmafRegistry(num, date, tirs){
     <td>${t.person||'—'}</td>
     <td>${t.plate||'—'}</td>
   </tr>`).join('');
-  const win=window.open('','_blank','width=900,height=640');
-  win.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8">
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
   <title>Реестр ТИР №${num}</title>
   <style>
     body{font-family:'Times New Roman',serif;margin:20mm 15mm;font-size:12pt;color:#000}
@@ -8605,11 +8623,23 @@ function printAsmafRegistry(num, date, tirs){
     <div>Принял: _____________</div>
     <div>Дата: ${fmt(date)}</div>
   </div>
-  <div style="margin-top:16px;text-align:center">
-    <button onclick="window.print()" style="padding:8px 20px;font-size:12pt;cursor:pointer">🖨 Распечатать</button>
-  </div>
-  </body></html>`);
-  win.document.close();
+  </body></html>`;
+}
+
+// ---- Сформированные реестры: список и печать копии ----
+function openRegistryList(kind){
+  const tir=kind==='tir', list=(tir?ASMAF_REGISTRIES:DOZ_REGISTRIES)||[];
+  document.getElementById('reglist-title').textContent=tir?'🗂 Реестры ТИР, сданные в АСМАП':'🗂 Реестры дозволов, сданные в МИНТРАНС';
+  document.getElementById('reglist-body').innerHTML=list.length?`<table class="tbl" style="font-size:13px;"><thead><tr><th>№</th><th>Дата</th><th style="text-align:right">Кол-во</th><th></th></tr></thead><tbody>${list.slice().reverse().map(r=>{ const ids=(tir?r.tirs:r.dozv)||[];
+      return `<tr><td><b>${r.num}</b></td><td>${fmt(r.date)}</td><td style="text-align:right">${ids.length}</td><td style="text-align:right"><button class="btn xs primary" onclick="printRegistryCopy('${kind}','${r.id}')">🖨 Печать</button></td></tr>`; }).join('')}</tbody></table>`:'<div style="padding:20px;text-align:center;color:var(--text3)">Реестров ещё нет</div>';
+  openModal('modal-reglist');
+}
+function printRegistryCopy(kind, id){
+  const tir=kind==='tir', r=((tir?ASMAF_REGISTRIES:DOZ_REGISTRIES)||[]).find(x=>x.id===id); if(!r) return;
+  const ids=(tir?r.tirs:r.dozv)||[], src=tir?TIRS:DOZV;
+  const items=ids.map(i=>src.find(x=>x.id===i)).filter(Boolean);
+  if(items.length<ids.length&&!confirm(`В реестре ${ids.length} шт., найдено ${items.length} (остальные удалены из системы). Печатать найденные?`)) return;
+  if(tir) printAsmafRegistry(r.num, r.date, items); else printDozRegistry(r.num, r.date, items);
 }
 
 // ============ ГОДОВЫЕ РЕЕСТРЫ (ТИР / Дозволы / Рейсы) ============
@@ -11416,7 +11446,10 @@ async function _generateMintransRegistryImpl(){
   saveAll(); saveCompanySettings(); closeModal('modal-mintrans-registry');
   toast(`Реестр №${regNum} сформирован. ${selected.length} дозволов сдано в МИНТРАНС.`);
   renderDozv();
-  // Print
+  printDozRegistry(regNum, date, selected);
+}
+function printDozRegistry(regNum, date, selected){ printHtmlDoc(dozRegistryHtml(regNum, date, selected)); }
+function dozRegistryHtml(regNum, date, selected){
   const rows=selected.map((d,i)=>`<tr>
     <td style="text-align:center">${i+1}</td>
     <td style="font-family:monospace;font-weight:bold">${d.num}</td>
@@ -11425,8 +11458,7 @@ async function _generateMintransRegistryImpl(){
     <td>${d.used===true?'Использован':d.used===false?'Не использован':'—'}</td>
     <td>${d.person||'—'}</td>
   </tr>`).join('');
-  const win=window.open('','_blank','width=880,height=600');
-  win.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Реестр ДОЗВОЛОВ №${regNum}</title>
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Реестр ДОЗВОЛОВ №${regNum}</title>
   <style>body{font-family:'Times New Roman',serif;margin:20mm 15mm;font-size:12pt}h2{text-align:center}
   .meta{text-align:center;margin-bottom:14px}table{width:100%;border-collapse:collapse}
   th{border:1px solid #000;padding:6px 8px;font-size:10pt;background:#f5f5f5}td{border:1px solid #000;padding:6px 8px;font-size:10pt}
@@ -11438,9 +11470,7 @@ async function _generateMintransRegistryImpl(){
   <tbody>${rows}</tbody></table>
   <div style="margin-top:8px;font-size:10pt">Итого дозволов: <b>${selected.length}</b></div>
   <div class="sign"><div>Сдал: _____________</div><div>Принял: _____________</div><div>Дата: ${fmt(date)}</div></div>
-  <div style="text-align:center;margin-top:14px"><button onclick="window.print()" style="padding:8px 20px;cursor:pointer">🖨 Распечатать</button></div>
-  </body></html>`);
-  win.document.close();
+  </body></html>`;
 }
 
 // ============ KASSA TRANSFER ============
