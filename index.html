@@ -2200,6 +2200,11 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
           <div class="form-row"><label>Балансовая/покупная стоимость (сум)</label><input type="text" inputmode="numeric" class="fmt-money" id="at-purchase-price" placeholder="250000000"></div>
           <div class="form-row"><label>Дата постановки на баланс</label><input type="date" id="at-balance-date"></div>
         </div>
+        <div class="form-grid-2" title="Из ведомости амортизации бухгалтера. Если заполнено — амортизация считается от этого остатка со следующего месяца (после переоценки ОС)">
+          <div class="form-row"><label>Остаточная стоимость (сум)</label><input type="text" inputmode="numeric" class="fmt-money" id="at-depr-residual" placeholder="по ведомости бухгалтера"></div>
+          <div class="form-row"><label>Остаток на дату</label><input type="date" id="at-depr-residual-date"></div>
+        </div>
+        <div class="form-row"><label>Амортизация в месяц (сум) <span style="color:var(--text3);font-weight:400;">— по ведомости; если пусто — стоимость × норма ÷ 12</span></label><input type="text" inputmode="numeric" class="fmt-money" id="at-depr-monthly"></div>
       </div>
       <div class="form-row"><label>Ответственное лицо (из контрагентов)<span id="at-resp-hint" style="display:none;color:var(--text3);font-weight:400;"> — арендодатель для отчёта по НДФЛ</span></label>
         <select id="at-resp-id">
@@ -3429,7 +3434,7 @@ function mapTransportFromDb(r, kontragentyList) {
     currentMileage: r.current_mileage, mileageUpdatedAt: r.mileage_updated_at||'',
     maintenanceStatus: r.maintenance_status||'', plannedToMileage: r.planned_to_mileage,
     contractNum: r.contract_num||'', contractPrice: r.contract_price, contractStatus: r.contract_status||'active',
-    purchasePrice: r.purchase_price, balanceDate: r.balance_date||'', asmapInclude: !!r.asmap_include,
+    purchasePrice: r.purchase_price, balanceDate: r.balance_date||'', deprResidual: r.depr_residual, deprResidualDate: r.depr_residual_date||'', deprMonthly: r.depr_monthly, asmapInclude: !!r.asmap_include,
   };
 }
 
@@ -7469,6 +7474,8 @@ function openEditTransport(id){
     const csrEl=document.getElementById('at-contract-status');if(csrEl)csrEl.value=t.contractStatus||'active';
     const ppEl=document.getElementById('at-purchase-price');if(ppEl)ppEl.value=t.purchasePrice?formatNumberSpaces(String(t.purchasePrice)):'';
     const bdEl=document.getElementById('at-balance-date');if(bdEl)bdEl.value=t.balanceDate||'';
+    [['at-depr-residual',t.deprResidual],['at-depr-monthly',t.deprMonthly]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el) el.value=v?formatNumberSpaces(String(v)):''; });
+    const rdEl=document.getElementById('at-depr-residual-date');if(rdEl)rdEl.value=t.deprResidualDate||'';
     const asmapEl=document.getElementById('at-asmap-include');if(asmapEl)asmapEl.checked=!!t.asmapInclude;
     toggleTransportContractField();
     fillTransportDocsToModal(t);
@@ -7582,6 +7589,9 @@ async function _saveTransportImpl(){
     contract_status: owner==='Аренда'?(document.getElementById('at-contract-status')?.value||'active'):'active',
     purchase_price: owner==='ММ'?(numVal('at-purchase-price')||null):null,
     balance_date: owner==='ММ'?(document.getElementById('at-balance-date')?.value||null):null,
+    depr_residual: owner==='ММ'?(numVal('at-depr-residual')||null):null,
+    depr_residual_date: owner==='ММ'?(document.getElementById('at-depr-residual-date')?.value||null):null,
+    depr_monthly: owner==='ММ'?(numVal('at-depr-monthly')||null):null,
     asmap_include: document.getElementById('at-asmap-include')?.checked||false,
   };
   const { data, error } = await sbClient.from('transport').insert(record).select().single();
@@ -7615,6 +7625,9 @@ async function updateTransport(id){
     contract_status: owner==='Аренда'?(document.getElementById('at-contract-status')?.value||'active'):'active',
     purchase_price: owner==='ММ'?(numVal('at-purchase-price')||null):null,
     balance_date: owner==='ММ'?(document.getElementById('at-balance-date')?.value||null):null,
+    depr_residual: owner==='ММ'?(numVal('at-depr-residual')||null):null,
+    depr_residual_date: owner==='ММ'?(document.getElementById('at-depr-residual-date')?.value||null):null,
+    depr_monthly: owner==='ММ'?(numVal('at-depr-monthly')||null):null,
     asmap_include: document.getElementById('at-asmap-include')?.checked||false,
     docs: getTransportDocsFromModal(),
   };
@@ -7625,6 +7638,7 @@ async function updateTransport(id){
     techpass:updates.techpass, vin:updates.vin, contract_start:updates.contract_start, contract_end:contract_end,
     contractNum:updates.contract_num||'', contractPrice:updates.contract_price, contractStatus:updates.contract_status,
     purchasePrice:updates.purchase_price, balanceDate:updates.balance_date||'', asmapInclude:updates.asmap_include,
+    deprResidual:updates.depr_residual, deprResidualDate:updates.depr_residual_date||'', deprMonthly:updates.depr_monthly,
     docs:updates.docs });
   closeModal('modal-add-transport');
   document.querySelector('#modal-add-transport .modal-head h3').textContent='🚛 Добавить транспорт';
@@ -9800,8 +9814,12 @@ function deprRate(t){ const d=SHARES.depr||{}; const v=(d.byType||{})[t.type]; r
 function deprAssets(){
   return TRANSPORT.filter(t=>t.owner==='ММ'&&t.contractStatus!=='sold').map(t=>{
     const ob=ownerByTruck(t.id), price=Number(t.purchasePrice)||0, rate=deprRate(t);
-    let start=''; if(t.balanceDate){ const d=new Date(t.balanceDate+'T00:00:00'); const n=new Date(d.getFullYear(), d.getMonth()+1, 1); start=n.getFullYear()+'-'+String(n.getMonth()+1).padStart(2,'0'); }
-    return {t, price, rate, start, monthly:price*rate/100/12, ownerId:ob?ob.o.id:mainOwner().id, ok:!!(price&&start&&rate)};
+    const nextM=ds=>{ if(!ds) return ''; const d=new Date(ds+'T00:00:00'); const n=new Date(d.getFullYear(), d.getMonth()+1, 1); return n.getFullYear()+'-'+String(n.getMonth()+1).padStart(2,'0'); };
+    // после переоценки: от остаточной стоимости на дату (по ведомости), иначе — от балансовой стоимости с даты постановки
+    const res=Number(t.deprResidual)||0, fromRes=!!(res&&t.deprResidualDate);
+    const cap=fromRes?res:price, start=fromRes?nextM(t.deprResidualDate):nextM(t.balanceDate);
+    const monthly=Number(t.deprMonthly)||price*rate/100/12;
+    return {t, price, cap, fromRes, rate, start, monthly, ownerId:ob?ob.o.id:mainOwner().id, ok:!!(cap&&start&&monthly>0)};
   });
 }
 function monthsBetween(a,b){ return (+b.slice(0,4)-+a.slice(0,4))*12+(+b.slice(5,7)-+a.slice(5,7)); }
@@ -9809,7 +9827,7 @@ function monthsBetween(a,b){ return (+b.slice(0,4)-+a.slice(0,4))*12+(+b.slice(5
 function deprForMonth(a, m){
   if(!a.ok||m<a.start) return 0;
   const before=a.monthly*monthsBetween(a.start, m);
-  return Math.max(0, Math.min(a.monthly, a.price-before));
+  return Math.max(0, Math.min(a.monthly, a.cap-before));
 }
 async function profitSetDeprRate(v){
   const n=Number(String(v).replace(',','.')); if(!(n>=0&&n<=100)){ alert('Норма — число от 0 до 100'); return; }
@@ -9888,15 +9906,15 @@ function renderProfitReport(){
         `<tr style="background:var(--surface2);"><td style="font-size:11.5px;font-weight:600;">к уплате за ${q} кв.<div style="font-weight:400;font-size:10.5px;color:var(--text3);">с начала года − уже за прошлые кв.</div></td>${PE.map(o=>small(qp(o.id)*rate/100,true)).join('')}${small(mmDue,true)}</tr>`; }).join('')}</tbody></table>`;
   // амортизация: список машин ММ и чего не хватает
   const yM=cy.rows.map(r=>r.month), pM=c.rows.map(r=>r.month);
-  const DA=c.DA, noData=DA.filter(a=>!a.price||!a.start), noRate=!(SHARES.depr||{}).rate&&!Object.keys((SHARES.depr||{}).byType||{}).length;
+  const DA=c.DA, noData=DA.filter(a=>!a.cap||!a.start), noRate=!(SHARES.depr||{}).rate&&!Object.keys((SHARES.depr||{}).byType||{}).length&&DA.some(a=>a.cap&&a.start&&!Number(a.t.deprMonthly));
   const deprWarn=(noRate&&DA.length?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Норма амортизации не задана (вверху справа, % в год — у бухгалтера) — амортизация не учтена.</span></div>`:'')+
-    (noData.length?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Транспорт ММ без балансовой стоимости или даты постановки на баланс: <b>${noData.length}</b> из ${DA.length} — их амортизация не учтена. Заполните в карточке Транспорта (по ведомости бухгалтера).</span></div>`:'');
+    (noData.length?`<div class="alert amber" style="margin-bottom:8px;"><span class="ai">⚠️</span><span class="at">Транспорт ММ без стоимости/остатка или даты: <b>${noData.length}</b> из ${DA.length} — их амортизация не учтена. Заполните в карточке Транспорта (по ведомости бухгалтера).</span></div>`:'');
   const deprList=DA.length?`<details style="margin-bottom:12px;"><summary style="font-weight:600;cursor:pointer;">Амортизация транспорта ММ (${DA.filter(a=>a.ok).length} из ${DA.length} считаются)</summary>
-    <table class="tbl" style="font-size:12px;margin-top:6px;"><thead><tr><th>Машина</th><th>Чья</th><th style="text-align:right">Балансовая стоимость</th><th>На балансе с</th><th style="text-align:right">Норма</th><th style="text-align:right">В месяц</th><th style="text-align:right">За период</th><th style="text-align:right">Остаток на конец периода</th></tr></thead><tbody>
+    <table class="tbl" style="font-size:12px;margin-top:6px;"><thead><tr><th>Машина</th><th>Чья</th><th style="text-align:right">Стоимость / остаток</th><th>Считается с</th><th style="text-align:right">Норма</th><th style="text-align:right">В месяц</th><th style="text-align:right">За период</th><th style="text-align:right">Остаток на конец периода</th></tr></thead><tbody>
     ${DA.slice().sort((a,b)=>(a.t.callsign||'').localeCompare(b.t.callsign||'')).map(a=>{ const per=pM.reduce((s,m)=>s+deprForMonth(a,m),0), last=pM[pM.length-1];
-      const left=a.ok&&last?Math.max(0,a.price-a.monthly*Math.max(0,monthsBetween(a.start,last)+1)):null;
+      const left=a.ok&&last?Math.max(0,a.cap-a.monthly*Math.max(0,monthsBetween(a.start,last)+1)):null;
       return `<tr style="${a.ok?'':'color:var(--text3);'}"><td>${escapeHtml(a.t.callsign||'')} <span style="font-size:11px;color:var(--text3);">${escapeHtml(a.t.plate||'')} · ${escapeHtml(a.t.type||'')}</span></td><td>${dot(a.ownerId)}${escapeHtml(ownerName(a.ownerId).split(' ')[0])}</td>
-        <td style="text-align:right">${a.price?fmtN(a.price):'<span style="color:var(--amber)">нет</span>'}</td><td>${a.t.balanceDate?fmt(a.t.balanceDate):'<span style="color:var(--amber)">нет</span>'}</td><td style="text-align:right">${a.rate?a.rate+'%':'—'}</td>
+        <td style="text-align:right">${a.cap?fmtN(a.cap)+(a.fromRes?'<div style="font-size:10.5px;color:var(--text3);">остаток на '+fmt(a.t.deprResidualDate)+'</div>':''):'<span style="color:var(--amber)">нет</span>'}</td><td>${a.start?vatMonthLabel(a.start):'<span style="color:var(--amber)">нет даты</span>'}</td><td style="text-align:right">${Number(a.t.deprMonthly)?'<span title="по ведомости">ведом.</span>':(a.rate?a.rate+'%':'—')}</td>
         <td style="text-align:right">${a.ok?fmtN(a.monthly):'—'}</td><td style="text-align:right;font-weight:600;">${per?fmtN(per):'—'}</td><td style="text-align:right">${left!=null?fmtN(left):'—'}</td></tr>`; }).join('')}
     </tbody></table></details>`:'';
   const assets=c.assets.length?`<div style="font-weight:600;margin:4px 0 6px;">Покупки, отмеченные «🏗 ОС», — не в расходах. Внесите их в карточку Транспорта (балансовая стоимость + дата) — тогда пойдут в амортизацию</div>
