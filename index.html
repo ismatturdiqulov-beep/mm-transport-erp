@@ -1043,6 +1043,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         <button class="btn red-btn" onclick="openModal('modal-add-expense')">+ Расход</button>
         <button class="btn" onclick="openKassaPayoutModal()">💵 Выдача</button>
         <button class="btn" onclick="openModal('modal-kassa-transfer')">🔄 Перевод</button>
+        <button class="btn" onclick="openBankRec()" title="Сверка Р/С с выпиской Капиталбанка (Excel)">🏦 Сверка с банком</button>
         <button class="btn" onclick="openExchangeModal()" title="Обналичка / перечисление через контрагента или обмен валют">🔁 Обмен</button>
         <button class="btn" onclick="openWalletSettings()">⚙️ Кошельки</button>
       </div>
@@ -2318,6 +2319,13 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- ASMAF REGISTRY -->
+<div class="overlay" id="modal-bankrec">
+  <div class="modal" style="max-width:1100px;">
+    <div class="modal-head"><h3>🏦 Сверка Р/С с выпиской банка</h3><span class="modal-close" onclick="closeModal('modal-bankrec')">×</span></div>
+    <div class="modal-body" id="bankrec-body"></div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-bankrec')">Закрыть</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-reglist">
   <div class="modal">
     <div class="modal-head"><h3 id="reglist-title">🗂 Реестры</h3><span class="modal-close" onclick="closeModal('modal-reglist')">×</span></div>
@@ -3500,7 +3508,7 @@ function mapKassaFromDb(r) {
     id: r.id, wallet: r.wallet, type: r.type, date: r.date||'', cat: r.category||'',
     from: r.from_name||'', to: r.to_name||'', desc: r.description||'', amount: Number(r.amount)||0,
     tripId: r.trip_id||'', tripExpId: r.trip_exp_id||'', maintenanceId: r.maintenance_id||'',
-    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'', sourceId: r.source_id||'', fixedRef: r.fixed_ref||'', taxCode: r.tax_code||'',
+    financeId: r.finance_id||'', createdAt: r.created_at||'', project: r.project||'', sourceId: r.source_id||'', fixedRef: r.fixed_ref||'', bankRef: r.bank_ref||'', taxCode: r.tax_code||'',
     cancelled: !!r.cancelled, cancelReason: r.cancel_reason||'', cancelledAt: r.cancelled_at||'',
     reversesId: r.reverses_id||'', pairId: r.pair_id||'',
   };
@@ -9992,6 +10000,201 @@ function renderProfitReport(){
     <b>Не учтено:</b> расходы без счёт-фактур (наличные — налоговая их не принимает); аренда по договорам с физлицами.<br>
     Это ориентир, чтобы объяснить каждому его налог. Фактический налог на прибыль — по отчёту бухгалтера.</div>`;
 }
+// ---- Сверка Р/С с банковской выпиской (0101) ----
+// Исмат загружает «Выписка по счёту (Excel)» Капиталбанка. Система ищет каждой строке банка запись
+// в кассе (кошелёк Р/С): то же направление и сумма, дата ±3 дня. Ничего не пишет без кнопки.
+// Связанные/отмеченные строки запоминаются в mm_bank_lines по ключу ref — повторная загрузка
+// не задваивает. У связанной записи кассы — тот же bank_ref (уникален в компании).
+let BANK_REC=null;
+const BANK_WALLET='bank';
+function bankNum(v){ if(typeof v==='number') return v; const n=parseFloat(String(v||'').replace(/\s/g,'').replace(/,/g,'').replace(/\.$/,'')); return isNaN(n)?0:n; }
+function bankDate(v){
+  if(v instanceof Date) return v.toISOString().slice(0,10);
+  const m=String(v||'').match(/^(\d{2})\.(\d{2})\.(\d{4})$/); return m?`${m[3]}-${m[2]}-${m[1]}`:'';
+}
+function bankParseStatement(wb){
+  const ws=wb.worksheets[0], out={account:'', open:null, close:null, lines:[], days:[]};
+  ws.eachRow(row=>{
+    const c=[]; for(let i=1;i<=12;i++) c.push(vatCellVal(row.getCell(i)));
+    const txt=c.map(x=>x==null?'':String(x)).join(' ');
+    if(!out.account){ const m=txt.match(/№ сч[её]та\s*(\d{20})/); if(m) out.account=m[1]; }
+    if(out.open==null&&/Начало дня/.test(txt)){ out.open=bankNum(c[3]); out.close=bankNum(c[6]); return; }
+    const name=String(c[4]||'');
+    const it=name.match(/^Итого за (\d{2})\.(\d{2})\.(\d{4})/);
+    if(it){ const s=String(c[10]||''), mi=s.match(/Входящее сальдо:\s*([\d,.\-]+)/), mo=s.match(/Исходящее сальдо:\s*([\d,.\-]+)/);
+      out.days.push({date:`${it[3]}-${it[2]}-${it[1]}`, open:mi?bankNum(mi[1]):null, close:mo?bankNum(mo[1]):null}); return; }
+    const date=bankDate(c[1]); if(typeof c[0]!=='number'||!date) return;
+    const debit=bankNum(c[8]), credit=bankNum(c[9]); if(!debit&&!credit) return;
+    const dir=credit>0?'in':'out', amount=Math.round((credit||debit)*100)/100, docNo=String(c[3]??'').trim();
+    const purpose=String(c[10]??'').replace(/\s+/g,' ').trim(), inn=String(c[5]??'').trim(), acc=String(c[6]??'').trim();
+    const l={date, docNo, dir, amount, name:name.replace(/\s+/g,' ').trim(), inn, acc, purpose, ref:`xls:${date}|${docNo}|${dir}|${amount}`};
+    // комиссия банка: со своего ИНН на счёт доходов банка 16401…, «За документ №…» / «За обслуживание…»
+    l.fee=dir==='out'&&(acc.startsWith('16401')||/^За (документ|обслуживание)/i.test(purpose))&&(!COMPANY.inn||inn===COMPANY.inn);
+    const fd=l.fee&&purpose.match(/За документ №\s*(\d+)/); l.forDoc=fd?fd[1]:'';
+    out.lines.push(l);
+  });
+  return out;
+}
+function bankDirOf(k){ return (k.type==='income'||k.type==='trip_payment')?'in':'out'; }
+function bankSigned(k){ return (k.type==='income'||k.type==='trip_payment')?k.amount:(k.type==='expense'||k.type==='payout')?-k.amount:0; }
+function bankSysBalanceEnd(date){ return (KASSA_INIT[BANK_WALLET]||0)+KASSA.filter(k=>k.wallet===BANK_WALLET&&k.date<=date).reduce((s,k)=>s+bankSigned(k),0); }
+function bankIsAngren(inn){ return !!inn&&((SHARES.bankAngrenInn||[]).includes(inn)||(SHARES.vatAngrenStir||['301015952']).includes(inn)||(SHARES.vatStir||{})[inn]==='angren'); }
+function bankMatch(){
+  const R=BANK_REC, used=new Set();
+  R.lines.forEach(l=>{ const s=R.saved.get(l.ref); l.state=s?s.status:''; l.kassaId=s&&s.kassa_id||''; l.note=s?(s.note||''):''; l.sug=null; l.sure=false; l.angren=!s&&bankIsAngren(l.inn); if(l.kassaId) used.add(l.kassaId); });
+  // запись кассы уже связана с этой строкой (bank_ref), но память строки потеряна — считаем связанной
+  R.lines.filter(l=>!l.state).forEach(l=>{ const k=KASSA.find(x=>x.bankRef===l.ref); if(k){ l.state='linked'; l.kassaId=k.id; used.add(k.id); } });
+  const cands=KASSA.filter(k=>k.wallet===BANK_WALLET&&!k.cancelled&&k.cat!=='reversal'&&!k.bankRef&&k.type!=='transfer_marker')
+    .sort((a,b)=>(a.createdAt||'')<(b.createdAt||'')?-1:1);
+  for(const dd of [0,1,2,3]) R.lines.filter(l=>!l.state&&!l.sug).forEach(l=>{
+    const c=cands.filter(k=>!used.has(k.id)&&bankDirOf(k)===l.dir&&Math.abs(k.amount-l.amount)<0.5&&Math.abs(daysDiff(k.date,l.date))===dd);
+    if(!c.length) return;
+    l.sug=c[0]; used.add(c[0].id);
+    l.sure=dd===0&&c.every(k=>k.date===c[0].date);   // несколько одинаковых в один день — взаимозаменяемы
+  });
+  const from=R.lines.reduce((m,l)=>l.date<m?l.date:m,'9999'), to=R.lines.reduce((m,l)=>l.date>m?l.date:m,'');
+  R.from=from; R.to=to;
+  R.sysOnly=cands.filter(k=>!used.has(k.id)&&k.date>=from&&k.date<=to);
+}
+function openBankRec(){ if(!BANK_REC) BANK_REC={lines:[], saved:new Map(), days:[]}; renderBankRec(); openModal('modal-bankrec'); }
+function bankLoadFile(event){
+  const file=event.target.files[0]; event.target.value=''; if(!file) return;
+  const reader=new FileReader();
+  reader.onload=async e=>{
+    try{
+      const wb=new ExcelJS.Workbook(); await wb.xlsx.load(e.target.result);
+      const st=bankParseStatement(wb);
+      if(!st.account){ alert('Не похоже на «Выписку по счёту» Капиталбанка — не найден номер счёта.'); return; }
+      const mine=(COMPANY.bankAccount||'').replace(/\s/g,'');
+      if(mine&&st.account!==mine){ alert(`Это выписка по счёту ${st.account}, а счёт MM — ${mine}.${st.account.endsWith('005')?' Счёт …005 — Ангрен Каолина, он сверяется в блоке Ангрена.':''}`); return; }
+      if(!st.lines.length){ alert('В выписке нет операций за этот период.'); }
+      const res=await sbClient.from('mm_bank_lines').select('*').eq('account', st.account);
+      if(res.error){ alert('Не удалось загрузить прошлую сверку: '+res.error.message); return; }
+      BANK_REC={...st, file:file.name, saved:new Map((res.data||[]).map(r=>[r.ref,r])), pending:null};
+      bankMatch(); renderBankRec();
+    }catch(err){ alert('Не удалось прочитать файл: '+err.message); }
+  };
+  reader.readAsArrayBuffer(file);
+}
+async function bankSaveLine(l, status, kassaId, note){
+  const R=BANK_REC;
+  if(kassaId){
+    const u=await sbClient.from('kassa').update({bank_ref:l.ref}).eq('id',kassaId);
+    if(u.error) return u.error.message;
+    const k=KASSA.find(x=>x.id===kassaId); if(k) k.bankRef=l.ref;
+  }
+  const res=await sbClient.from('mm_bank_lines').insert({company_id:CURRENT_PROFILE.company_id, account:R.account, ref:l.ref, date:l.date, doc_no:l.docNo||null, dir:l.dir,
+    amount:l.amount, name:l.name||null, inn:l.inn||null, purpose:l.purpose||null, status, kassa_id:kassaId||null, note:note||null}).select().single();
+  if(res.error){
+    if(kassaId){ await sbClient.from('kassa').update({bank_ref:null}).eq('id',kassaId); const k=KASSA.find(x=>x.id===kassaId); if(k) k.bankRef=''; }
+    return res.error.message;
+  }
+  R.saved.set(l.ref, res.data); return null;
+}
+async function bankLink(i){ const l=BANK_REC.lines[i]; if(!l||!l.sug) return; const e=await bankSaveLine(l,'linked',l.sug.id); if(e) alert('Не удалось: '+e); bankMatch(); renderBankRec(); }
+async function bankLinkSure(){
+  const list=BANK_REC.lines.filter(l=>!l.state&&l.sug&&l.sure); let ok=0;
+  for(const l of list){ const e=await bankSaveLine(l,'linked',l.sug.id); if(e){ alert('Остановлено: '+e); break; } ok++; }
+  bankMatch(); renderBankRec(); toast(`Связано: ${ok}`);
+}
+async function bankIgnore(i, kind){
+  const l=BANK_REC.lines[i]; if(!l) return;
+  const note=kind==='angren'?'Ангрен Каолин':prompt('Почему это не операция MM? (будет видно в сверке)');
+  if(!note||!note.trim()) return;
+  const e=await bankSaveLine(l,'ignored',null,note.trim()); if(e){ alert('Не удалось: '+e); return; }
+  if(kind==='angren'&&l.inn&&!bankIsAngren(l.inn)){ SHARES.bankAngrenInn=[...(SHARES.bankAngrenInn||[]), l.inn]; await saveCompanySettings(); }
+  bankMatch(); renderBankRec();
+}
+async function bankIgnoreAngrenAll(){
+  const list=BANK_REC.lines.filter(l=>!l.state&&!l.sug&&l.angren); let ok=0;
+  if(!confirm(`Отметить ${list.length} операций как деньги Ангрен Каолина (не MM)?`)) return;
+  for(const l of list){ const e=await bankSaveLine(l,'ignored',null,'Ангрен Каолин'); if(e){ alert('Остановлено: '+e); break; } ok++; }
+  bankMatch(); renderBankRec(); toast(`Отмечено как Ангрен: ${ok}`);
+}
+async function bankUnlink(i){
+  const l=BANK_REC.lines[i], s=l&&BANK_REC.saved.get(l.ref); if(!l||!l.state) return;
+  if(!confirm('Снять отметку сверки с этой строки банка? Сама запись кассы не изменится.')) return;
+  if(l.kassaId){ const u=await sbClient.from('kassa').update({bank_ref:null}).eq('id',l.kassaId); if(u.error){ alert('Не удалось: '+u.error.message); return; } const k=KASSA.find(x=>x.id===l.kassaId); if(k) k.bankRef=''; }
+  if(s){ const d=await sbClient.from('mm_bank_lines').delete().eq('id',s.id); if(d.error){ alert('Не удалось: '+d.error.message); return; } }
+  BANK_REC.saved.delete(l.ref); bankMatch(); renderBankRec();
+}
+// комиссии банка — все разом; комиссия связывается с платежом (pair_id), как «+ комиссия банка»
+async function bankRecordFees(){
+  const R=BANK_REC, list=R.lines.filter(l=>!l.state&&!l.sug&&l.fee);
+  if(!list.length) return;
+  if(!confirm(`Записать ${list.length} комиссий банка на ${fmtN(list.reduce((s,l)=>s+l.amount,0))} сум расходом с Р/С?`)) return;
+  let ok=0;
+  for(const l of list){
+    const pl=l.forDoc?R.lines.find(x=>x.date===l.date&&x.docNo===l.forDoc&&x.dir==='out'&&!x.fee):null;
+    const payK=pl?KASSA.find(k=>k.id===(pl.kassaId||(pl.sug&&pl.sug.id))):null;
+    let pairId=payK?payK.pairId||null:null;
+    if(payK&&!pairId){ pairId=crypto.randomUUID(); const u=await sbClient.from('kassa').update({pair_id:pairId}).eq('id',payK.id); if(u.error) pairId=null; else payK.pairId=pairId; }
+    const ins=await sbClient.from('kassa').insert({company_id:CURRENT_PROFILE.company_id, wallet:BANK_WALLET, type:'expense', date:l.date, category:'bank_fee', pair_id:pairId,
+      to_name:'Капиталбанк', description:'Комиссия банка: '+l.purpose, amount:l.amount}).select().single();
+    if(ins.error){ alert('Остановлено: '+ins.error.message); break; }
+    KASSA.push(mapKassaFromDb(ins.data));
+    const e=await bankSaveLine(l,'linked',ins.data.id); if(e){ alert('Комиссия записана, но не отмечена в сверке: '+e); break; }
+    if(pairId) autoAssignFee(ins.data.id);
+    ok++;
+  }
+  bankMatch(); renderBankRec(); renderKassa(); toast(`Записано комиссий: ${ok}`);
+}
+// записать строку банка обычной формой кассы (с контрагентом, категорией…) — потом сама свяжется
+function bankRecord(i){
+  const l=BANK_REC.lines[i]; if(!l) return; BANK_REC.pending=l.ref;
+  const set=(id,v)=>{ const e=document.getElementById(id); if(e) e.value=v; };
+  if(l.dir==='out'){
+    openModal('modal-add-expense');
+    set('exp-wallet',BANK_WALLET); fillExpenseSources(); set('exp-date',l.date); setNumVal('exp-amount',l.amount);
+    set('exp-to',l.name); set('exp-desc',l.purpose); set('exp-fee','none'); toggleExpExtra();
+  } else {
+    openKassaIncomeModal();
+    set('ki-wallet',BANK_WALLET); set('ki-date',l.date); setNumVal('ki-amount',l.amount); set('ki-from',l.name); set('ki-desc',l.purpose);
+  }
+}
+async function bankAfterRecord(){
+  const R=BANK_REC; if(!R||!R.pending) return;
+  const ref=R.pending; R.pending=null; bankMatch();
+  const l=R.lines.find(x=>x.ref===ref);
+  if(l&&!l.state&&l.sug){ const e=await bankSaveLine(l,'linked',l.sug.id); if(e) alert('Запись сделана, но не отмечена в сверке: '+e); bankMatch(); }
+  renderBankRec();
+}
+function renderBankRec(){
+  const body=document.getElementById('bankrec-body'); if(!body) return;
+  const R=BANK_REC;
+  const load=`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+    <label class="btn ${R&&R.lines.length?'':'primary'}" style="cursor:pointer;">📂 Загрузить выписку (Excel)<input type="file" accept=".xlsx" style="display:none;" onchange="bankLoadFile(event)"></label>
+    <span style="font-size:11.5px;color:var(--text3);">Капиталбанк → «Выписка по счёту (Excel)», счёт MM ${escapeHtml(COMPANY.bankAccount||'')}. Можно за любой период — уже сверенное не задвоится.</span></div>`;
+  if(!R||!R.account){ body.innerHTML=load+'<div class="info-box">Загрузите выписку. Система найдёт каждой операции банка запись в кассе (Р/С) — та же сумма, дата ±3 дня — и покажет, чего в системе нет. Ничего не записывается без вашей кнопки.</div>'; return; }
+  const L=R.lines.map((l,i)=>({l,i}));
+  const miss=L.filter(x=>!x.l.state&&!x.l.sug), sug=L.filter(x=>!x.l.state&&x.l.sug), done=L.filter(x=>x.l.state);
+  const fees=miss.filter(x=>x.l.fee), ang=miss.filter(x=>x.l.angren&&!x.l.fee), other=miss.filter(x=>!x.l.fee&&!x.l.angren);
+  const sureN=sug.filter(x=>x.l.sure).length;
+  const sysEnd=bankSysBalanceEnd(R.to), diff=R.close-sysEnd;
+  const amt=l=>`<span style="font-family:var(--mono);font-weight:600;color:${l.dir==='in'?'var(--green)':'var(--red)'};">${l.dir==='in'?'+':'−'}${fmtN(l.amount)}</span>`;
+  const bl=l=>`<td style="white-space:nowrap;">${fmt(l.date)}</td><td>${escapeHtml(l.name)}<div style="font-size:10.5px;color:var(--text3);">${l.inn?'ИНН '+escapeHtml(l.inn)+' · ':''}№ ${escapeHtml(l.docNo)} · ${escapeHtml(l.purpose.slice(0,90))}</div></td><td style="text-align:right;">${amt(l)}</td>`;
+  const kDesc=k=>`${fmt(k.date)} · ${escapeHtml(k.to||k.from||'')}${k.desc?' · '+escapeHtml(k.desc.slice(0,60)):''}`;
+  const sec=(title,rows,extra)=>rows?`<div style="font-weight:600;margin:12px 0 6px;">${title} ${extra||''}</div><table class="tbl" style="font-size:12px;"><tbody>${rows}</tbody></table>`:'';
+  const tile=(label,val,color)=>`<div class="stat-card ${color||''}"><div class="sl">${label}</div><div class="sv" style="font-size:18px;">${val}</div></div>`;
+  body.innerHTML=load+
+    `<div style="font-size:12px;color:var(--text3);margin-bottom:8px;">Счёт ${escapeHtml(R.account)} · ${fmt(R.from)} — ${fmt(R.to)} · файл ${escapeHtml(R.file||'')}</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:10px;">
+      ${tile('Операций в выписке', R.lines.length,'blue')}${tile('Сверено', done.length, 'green')}${tile('Найдено — подтвердить', sug.length, sug.length?'amber':'')}${tile('Нет в системе', miss.length, miss.length?'red':'')}${tile('В системе, нет в банке', R.sysOnly.length, R.sysOnly.length?'amber':'')}
+    </div>
+    <div class="${Math.abs(diff)<1?'info-box':'alert amber'}" style="margin-bottom:8px;">${Math.abs(diff)<1?'✅':'<span class="ai">⚠️</span>'} <span class="at">Остаток на конец ${fmt(R.to)}: банк <b>${fmtN(R.close)}</b>, система (Р/С) <b>${fmtN(sysEnd)}</b>${Math.abs(diff)<1?' — сходится':` — разница <b>${fmtN(diff)}</b>`}</span></div>`+
+    sec('Найдено в системе — подтвердите', sug.map(({l,i})=>`<tr>${bl(l)}<td style="font-size:11.5px;">↔ ${kDesc(l.sug)}${l.sure?'':' <span class="tag amber">дата другая</span>'}</td><td><button class="btn xs ${l.sure?'primary':''}" onclick="bankLink(${i})">✓ Это она</button></td></tr>`).join(''),
+      sureN?`<button class="btn xs primary" onclick="bankLinkSure()">✓ Подтвердить все точные (${sureN})</button>`:'')+
+    sec('Нет в системе', other.map(({l,i})=>`<tr>${bl(l)}<td style="white-space:nowrap;"><button class="btn xs primary" onclick="bankRecord(${i})">➕ Записать</button> <button class="btn xs" onclick="bankIgnore(${i},'angren')" title="Деньги Ангрен Каолина на счёте MM">Ангрен</button> <button class="btn xs" onclick="bankIgnore(${i},'other')">Не MM…</button></td></tr>`).join(''))+
+    sec('Похоже на Ангрен Каолин (по ИНН)', ang.map(({l,i})=>`<tr>${bl(l)}<td style="white-space:nowrap;"><button class="btn xs" onclick="bankIgnore(${i},'angren')">Ангрен</button> <button class="btn xs" onclick="bankRecord(${i})">➕ Это MM — записать</button></td></tr>`).join(''),
+      ang.length?`<button class="btn xs" onclick="bankIgnoreAngrenAll()">Отметить все как Ангрен (${ang.length})</button>`:'')+
+    sec('Комиссии банка — нет в системе', fees.length?`<tr><td colspan="3" style="font-size:12px;">${fees.length} шт. на <b>${fmtN(fees.reduce((s,x)=>s+x.l.amount,0))}</b> сум (за платёжки, обслуживание счёта, пополнение карт)</td></tr>`:'',
+      fees.length?`<button class="btn xs primary" onclick="bankRecordFees()">➕ Записать все комиссии (${fees.length})</button>`:'')+
+    sec('Есть в системе (Р/С), но нет в выписке', R.sysOnly.map(k=>`<tr><td>${fmt(k.date)}</td><td>${escapeHtml(k.to||k.from||'')}<div style="font-size:10.5px;color:var(--text3);">${escapeHtml(catLabel(k.cat))}${k.desc?' · '+escapeHtml(k.desc.slice(0,80)):''}</div></td><td style="text-align:right;font-family:var(--mono);color:${bankSigned(k)<0?'var(--red)':'var(--green)'};">${bankSigned(k)<0?'−':'+'}${fmtN(k.amount)}</td><td style="font-size:11px;color:var(--text3);">ошибка в сумме/дате или не Р/С?</td></tr>`).join(''))+
+    (done.length?`<details style="margin-top:12px;"><summary style="cursor:pointer;font-weight:600;">Сверено (${done.length})</summary><table class="tbl" style="font-size:12px;margin-top:6px;"><tbody>${done.map(({l,i})=>{ const k=l.kassaId&&KASSA.find(x=>x.id===l.kassaId);
+      return `<tr>${bl(l)}<td style="font-size:11.5px;">${l.state==='ignored'?'⏭ '+escapeHtml(l.note):'↔ '+(k?kDesc(k):'запись кассы')}</td><td><button class="btn xs" onclick="bankUnlink(${i})" title="Снять отметку">↩</button></td></tr>`; }).join('')}</tbody></table></details>`:'')+
+    (R.days.length?`<details style="margin-top:10px;"><summary style="cursor:pointer;font-weight:600;">Остаток по дням: банк и система</summary><table class="tbl" style="font-size:12px;margin-top:6px;"><thead><tr><th>День</th><th style="text-align:right">Банк</th><th style="text-align:right">Система</th><th style="text-align:right">Разница</th></tr></thead><tbody>${R.days.map(d=>{ const s=bankSysBalanceEnd(d.date), df=(d.close||0)-s;
+      return `<tr><td>${fmt(d.date)}</td><td style="text-align:right">${fmtN(d.close)}</td><td style="text-align:right">${fmtN(s)}</td><td style="text-align:right;${Math.abs(df)<1?'color:var(--text3)':'color:var(--red);font-weight:600'}">${Math.abs(df)<1?'0':fmtN(df)}</td></tr>`; }).join('')}</tbody></table></details>`:'');
+}
 // ---- Подсказки «чьи деньги» (шаг 6б) ----
 // Возвращает {parts:[{owner_id, amount}], why, sure} или null. Ничего не размечает само —
 // только предлагает; принимает Исмат (по одной или «все уверенные» разом).
@@ -10602,6 +10805,7 @@ async function _saveExpenseImpl(){
   closeModal('modal-add-expense');
   document.getElementById('exp-amount').value='';
   toast('Расход зафиксирован: '+fmtN(amount)); renderKassa();
+  if(BANK_REC&&BANK_REC.pending) bankAfterRecord();
 }
 
 function openKassaIncomeModal(){
@@ -10635,6 +10839,7 @@ async function _saveKassaIncomeModalImpl(){
   closeModal('modal-kassa-income');
   document.getElementById('ki-amount').value='';
   toast('Приход: '+fmtN(amount)); renderKassa();
+  if(BANK_REC&&BANK_REC.pending) bankAfterRecord();
 }
 
 function openKassaIncome(wallet){
