@@ -2535,6 +2535,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         <div class="form-row" style="flex:1"><label>По (месяц)</label><input type="month" id="akt-to" onchange="renderAktSverki()"></div>
       </div>
       <div id="akt-summary" style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px;"></div>
+      <div id="akt-cats"></div>
       <div style="overflow-x:auto;max-height:400px;overflow-y:auto;">
         <table class="tbl" style="font-size:12px;" id="akt-table">
           <thead id="akt-thead"></thead>
@@ -8246,6 +8247,79 @@ function showKontragentHistory(id){
   renderAktSverki();
 }
 
+// ---- Акт сверки арендатора/водителя: таблички по категориям (2026-12-07) ----
+// Решение Исмата: отдельные таблички План / Дозволы / ТИР / Прочие / Поступления (дата + сумма),
+// пустая табличка остаётся пустой («ТИР не брал»), круговая диаграмма начислений, ниже —
+// полный список по датам, как раньше. Начальные остатки из старой базы (category='opening')
+// идут во входящий остаток отдельной строкой. Встречная строка отмены попадает в табличку
+// своей исходной записи с минусом — итоги категорий честные, баланс тот же.
+const AKT_CATS=[
+  {key:'plan',label:'План'},{key:'dozv',label:'Дозволы'},{key:'tir',label:'ТИР'},
+  {key:'other',label:'Прочие начисления'},{key:'pay',label:'Поступления'},
+];
+function aktEndOfMonth(ym){ const [y,m]=ym.split('-').map(Number); return `${ym}-${String(new Date(y,m,0).getDate()).padStart(2,'0')}`; }
+// короткая пометка для узкой таблички: дозвол → «Турция 2141», ТИР → номер
+function aktShortNote(key, txt){
+  if(key==='dozv'){ const m=txt.match(/^Дозвол\s+(\S+)\s*(?:\(([^)]*)\))?/i);
+    if(m){ const num=m[1].split('-').pop(); const c=(m[2]||'').replace(/\s*Е-?ПЕРМИТ/i,'').trim(); return (c?c+' ':'')+num; } }
+  if(key==='tir'){ const m=txt.match(/^ТИР\s+(\S+)/i); if(m) return m[1]; }
+  return txt;
+}
+function aktBuild(k, fromM, toM){
+  const rows=FINANCE.filter(f=>f.kontragentId===k.id);
+  const byId={}; rows.forEach(f=>byId[f.id]=f);
+  const isPay=f=>f.type==='payment'||f.type==='vacation';
+  const baseKey=f=>isPay(f)?'pay':(['plan','dozv','tir'].includes(f.cat)?f.cat:'other');
+  const allOps=rows.map(f=>{
+    const income=isPay(f), amount=income?(f.paid||0):(f.amount||0);
+    // встречная отмена → в табличку исходной записи с минусом
+    let key=baseKey(f), sign=1;
+    if(f.cat==='reversal'&&f.reversesId&&byId[f.reversesId]){ key=baseKey(byId[f.reversesId]); sign=-1; }
+    return {id:f.id, date:f.date, type:income?'income':'charge', amount, desc:f.desc,
+      cancelled:f.cancelled, cancelReason:f.cancelReason, rev:f.cat==='reversal',
+      opening:f.cat==='opening', key, catAmount:sign*amount};
+  }).sort((a,b)=>(a.date||'').localeCompare(b.date||''));
+  const toD=toM?aktEndOfMonth(toM):'';
+  const before=o=>fromM&&o.date<fromM+'-01';
+  const inP=o=>!before(o)&&(!toD||o.date<=toD);
+  const sgn=o=>o.type==='income'?o.amount:-o.amount;
+  const openingRows=allOps.filter(o=>o.opening&&inP(o));
+  const incomingBefore=allOps.filter(before).reduce((s,o)=>s+sgn(o),0);
+  const incoming=incomingBefore+openingRows.reduce((s,o)=>s+sgn(o),0);
+  const filtered=allOps.filter(o=>inP(o)&&!o.opening);
+  const groups={}; AKT_CATS.forEach(c=>groups[c.key]=[]);
+  filtered.forEach(o=>groups[o.key].push(o));
+  const totals={}; AKT_CATS.forEach(c=>totals[c.key]=groups[c.key].reduce((s,o)=>s+o.catAmount,0));
+  const charged=totals.plan+totals.dozv+totals.tir+totals.other, paid=totals.pay;
+  return {allOps, filtered, openingRows, incomingBefore, incoming, groups, totals, charged, paid, balance:incoming+paid-charged};
+}
+// print=true — компактный вид для бумаги (Times, мелкий шрифт)
+function aktCatTablesHtml(d, print){
+  const fs=print?'8pt':'11px', short=print?24:34;
+  const cell=(c)=>{
+    const list=d.groups[c.key];
+    const body=list.map(o=>{
+      const txt=(o.desc||'').trim(), sh0=aktShortNote(c.key,txt), sh=sh0.length>short?sh0.slice(0,short-1)+'…':sh0;
+      const neg=o.catAmount<0;
+      return `<tr${o.cancelled?' style="opacity:.55"':''}><td style="white-space:nowrap">${fmt(o.date)}</td>
+        <td title="${escapeHtml(txt)}" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${print?'#555':'var(--text3)'}">${escapeHtml(sh)}${o.cancelled?' (отм.)':''}${o.rev?' ↩':''}</td>
+        <td style="text-align:right;white-space:nowrap;${neg?'color:'+(print?'#c00':'var(--red)'):''}">${neg?'−':''}${fmtN(Math.abs(o.catAmount))}</td></tr>`;
+    }).join('')||`<tr><td colspan="3" style="text-align:center;color:${print?'#999':'var(--text3)'};padding:6px">— нет —</td></tr>`;
+    const color=c.key==='pay'?(print?'green':'var(--green)'):(print?'#b00':'var(--red)');
+    return `<div style="border:1px solid ${print?'#999':'var(--border)'};border-radius:${print?0:6}px;overflow:hidden;break-inside:avoid;">
+      <div style="padding:4px 6px;font-weight:bold;background:${print?'#eee':'var(--bg3)'};font-size:${fs}">${c.label} <span style="font-weight:normal;color:${print?'#666':'var(--text3)'}">(${list.length})</span></div>
+      <table style="width:100%;border-collapse:collapse;table-layout:fixed;font-size:${fs}" class="akt-cat"><colgroup><col style="width:${print?'52pt':'76px'}"><col><col style="width:${print?'54pt':'82px'}"></colgroup>${body}
+      <tr style="font-weight:bold;border-top:1px solid ${print?'#999':'var(--border)'}"><td colspan="2">Итого</td><td style="text-align:right;white-space:nowrap;color:${color}">${fmtN(d.totals[c.key])}</td></tr></table></div>`;
+  };
+  const pie=buildCategoryPieChart(AKT_CATS.filter(c=>c.key!=='pay').map(c=>({label:c.label.replace(' начисления',''),amount:Math.max(0,d.totals[c.key])})),{size:print?110:130,topN:4,legendFontSize:print?'8pt':'11px'});
+  const pieCell=`<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;border:1px solid ${print?'#999':'var(--border)'};border-radius:${print?0:6}px;padding:6px;break-inside:avoid;">
+    <div style="font-size:${fs};font-weight:bold;margin-bottom:4px">На что начислено</div>${pie||`<div style="font-size:${fs};color:#999">нет начислений</div>`}</div>`;
+  const opening=d.openingRows.length?`<div style="font-size:${fs};margin:0 0 8px;padding:5px 8px;border:1px dashed ${print?'#999':'var(--border)'};">
+    Входящий остаток включает начальный остаток из старой базы: ${d.openingRows.map(o=>`${fmt(o.date)} — ${o.type==='income'?'+':'−'}${fmtN(o.amount)}`).join('; ')}</div>`:'';
+  return `${opening}<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:${print?'6px':'8px'};align-items:start;margin-bottom:${print?'12px':'14px'}">
+    ${AKT_CATS.map(cell).join('')}${pieCell}</div>`;
+}
+
 function renderAktSverki(){
   const k=KONTRAGENTY.find(x=>x.id===_aktKgId); if(!k) return;
   const fromM=(document.getElementById('akt-from')||{}).value||'';
@@ -8253,6 +8327,7 @@ function renderAktSverki(){
   const sm=document.getElementById('akt-summary');
   const tb=document.getElementById('akt-tbody');
   const thead=document.getElementById('akt-thead');
+  const catsEl=document.getElementById('akt-cats'); if(catsEl) catsEl.innerHTML='';
 
   // Фильтрация по периоду
   const inPeriod = (dateStr)=>{
@@ -8326,23 +8401,12 @@ function renderAktSverki(){
     // что и баланс контрагента), а не из k.ops (тот список заполняется только вручную
     // кнопкой "+ Операция" и не видит начислений от ТИР/дозволов/рейсов — раньше акт
     // сверки контрагента поэтому оставался пустым, хотя баланс уже считался правильно).
-    const allOps=FINANCE.filter(f=>f.kontragentId===k.id)
-      .map(f=>({id:f.id, date:f.date, type:(f.type==='payment'||f.type==='vacation')?'income':'charge',
-                amount:(f.type==='payment'||f.type==='vacation')?(f.paid||0):(f.amount||0),
-                desc:f.desc, cancelled:f.cancelled, cancelReason:f.cancelReason, rev:f.cat==='reversal'}))
-      .sort((a,b)=>new Date(a.date)-new Date(b.date));
-    const before=fromM?allOps.filter(o=>o.date<fromM+'-01'):[];
-    const incoming=before.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0)
-                  -before.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
-    let filtered=allOps;
-    if(fromM) filtered=filtered.filter(o=>o.date>=fromM+'-01');
-    if(toM){const e=new Date(toM);e.setMonth(e.getMonth()+1);e.setDate(0);filtered=filtered.filter(o=>o.date<=e.toISOString().split('T')[0]);}
-    const charged=filtered.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
-    const income=filtered.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0);
-    // Баланс — на КОНЕЦ выбранного периода (входящий + оплачено − начислено за период).
-    // Раньше здесь был баланс за всё время, и при смене периода итог не менялся
-    // (баг найден пользователем 2026-12-03 на акте Каюмова).
-    const totalBalance=incoming+income-charged;
+    // Баланс — на КОНЕЦ выбранного периода (входящий + оплачено − начислено за период);
+    // баг «итог не меняется при смене периода» найден Исматом 2026-12-03 на акте Каюмова.
+    // Начислено/оплачено — за вычетом отмен (как в табличках), баланс от этого не меняется.
+    const d=aktBuild(k, fromM, toM);
+    const {incoming, filtered}=d, charged=d.charged, income=d.paid, totalBalance=d.balance;
+    if(catsEl) catsEl.innerHTML=aktCatTablesHtml(d,false);
     if(sm) sm.innerHTML=`
       <div class="bs-card"><div class="bsl">Вход. остаток</div><div class="bsv ${incoming<0?'red':'green'}">${fmtN(incoming)}</div></div>
       <div class="bs-card"><div class="bsl">Начислено</div><div class="bsv red">${fmtN(charged)}</div></div>
@@ -8353,7 +8417,7 @@ function renderAktSverki(){
     // кассы"), помечаем отдельно — видно по наличию связанной записи в kassa
     // (kassa.finance_id), решение пользователя 2026-08-01.
     const kassaLinkedIds=new Set(KASSA.filter(kk=>kk.financeId).map(kk=>kk.financeId));
-    if(tb) tb.innerHTML=filtered.map(o=>`<tr>
+    if(tb) tb.innerHTML=`<tr style="background:var(--bg3)"><td colspan="3">Входящий остаток на начало периода</td><td style="text-align:right;font-weight:600;color:${incoming<0?'var(--red)':'var(--green)'}">${fmtN(incoming)}</td></tr>`+filtered.map(o=>`<tr>
       <td>${fmt(o.date)}</td>
       <td><span class="tag ${o.type==='income'?'green':'amber'}">${o.type==='income'?'Приход':'Начисл.'}</span>${o.type==='charge'&&kassaLinkedIds.has(o.id)?' <span class="tag gray" style="font-size:9px;" title="Реально списано из кассы">💵 из кассы</span>':''}</td>
       <td>${o.desc||'—'}${o.cancelled?' <span class="tag gray" title="'+escapeHtml(o.cancelReason||'')+'">отменена</span>':''}${o.rev?' <span class="tag gray">↩ отмена</span>':''}</td>
@@ -8369,7 +8433,7 @@ function printAktSverki(){
   const period=(fromM||'начало')+(toM?' — '+toM:'');
   const typeLabel={mm:'Собственник',tenant:'Арендатор',client:'Заказчик',service:'Сервис',other:'Прочий',hired_driver:'Наёмный водитель'};
 
-  let summaryHtml='', tableHtml='';
+  let summaryHtml='', tableHtml='', catsHtml='';
 
   if(k.type==='client'){
     const inPeriod=(d)=>{ if(!d)return true; if(fromM&&d<fromM+'-01')return false; if(toM){const e=new Date(toM);e.setMonth(e.getMonth()+1);e.setDate(0);if(d>e.toISOString().split('T')[0])return false;} return true; };
@@ -8397,22 +8461,12 @@ function printAktSverki(){
     </tbody></table>`;
   } else {
     // См. пояснение в renderAktSverki() — берём из finance, а не из k.ops.
-    const allOps=FINANCE.filter(f=>f.kontragentId===k.id)
-      .map(f=>({id:f.id, date:f.date, type:(f.type==='payment'||f.type==='vacation')?'income':'charge',
-                amount:(f.type==='payment'||f.type==='vacation')?(f.paid||0):(f.amount||0),
-                desc:f.desc, cancelled:f.cancelled, cancelReason:f.cancelReason, rev:f.cat==='reversal'}))
-      .sort((a,b)=>new Date(a.date)-new Date(b.date));
-    const before=fromM?allOps.filter(o=>o.date<fromM+'-01'):[];
-    const incoming=before.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0)-before.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
-    let filtered=allOps;
-    if(fromM)filtered=filtered.filter(o=>o.date>=fromM+'-01');
-    if(toM){const e=new Date(toM);e.setMonth(e.getMonth()+1);e.setDate(0);filtered=filtered.filter(o=>o.date<=e.toISOString().split('T')[0]);}
-    const charged=filtered.filter(o=>o.type==='charge').reduce((s,o)=>s+o.amount,0);
-    const income=filtered.filter(o=>o.type==='income').reduce((s,o)=>s+o.amount,0);
-    const totalBalance=incoming+income-charged;   // на конец периода (см. renderAktSverki)
+    const d=aktBuild(k, fromM, toM);   // на конец периода (см. renderAktSverki)
+    const {incoming, filtered}=d, charged=d.charged, income=d.paid, totalBalance=d.balance;
+    catsHtml=aktCatTablesHtml(d,true);
     summaryHtml=`<div class="sc"><div class="l">Вход. остаток</div><div class="v" style="color:${incoming<0?'red':'green'}">${fmtN(incoming)}</div></div><div class="sc"><div class="l">Начислено</div><div class="v" style="color:red">${fmtN(charged)}</div></div><div class="sc"><div class="l">Оплачено</div><div class="v" style="color:green">${fmtN(income)}</div></div><div class="sc"><div class="l">Баланс на конец периода</div><div class="v" style="color:${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))} ${totalBalance<0?'(долг)':'(переп.)'}</div></div>`;
     const kassaLinkedIdsP=new Set(KASSA.filter(kk=>kk.financeId).map(kk=>kk.financeId));
-    tableHtml=`<table><thead><tr><th>Дата</th><th>Тип</th><th>Описание</th><th style="text-align:right">Сумма</th></tr></thead><tbody>${filtered.map(o=>`<tr><td>${fmt(o.date)}</td><td>${o.type==='income'?'Приход':'Начисление'}${o.type==='charge'&&kassaLinkedIdsP.has(o.id)?' <span style="font-size:8pt;color:#666">(💵 из кассы)</span>':''}</td><td>${o.desc||'—'}${o.cancelled?' (отменена)':''}</td><td style="text-align:right;color:${o.type==='income'?'green':'red'}">${o.type==='income'?'+':'-'}${fmtN(o.amount)}</td></tr>`).join('')||'<tr><td colspan="4" style="text-align:center">Нет операций</td></tr>'}</tbody></table>`;
+    tableHtml=`<table><thead><tr><th>Дата</th><th>Тип</th><th>Описание</th><th style="text-align:right">Сумма</th></tr></thead><tbody><tr style="background:#f5f5f5"><td colspan="3">Входящий остаток на начало периода</td><td style="text-align:right;color:${incoming<0?'red':'green'}">${fmtN(incoming)}</td></tr>${filtered.map(o=>`<tr><td>${fmt(o.date)}</td><td>${o.type==='income'?'Приход':'Начисление'}${o.type==='charge'&&kassaLinkedIdsP.has(o.id)?' <span style="font-size:8pt;color:#666">(💵 из кассы)</span>':''}</td><td>${o.desc||'—'}${o.cancelled?' (отменена)':''}</td><td style="text-align:right;color:${o.type==='income'?'green':'red'}">${o.type==='income'?'+':'-'}${fmtN(o.amount)}</td></tr>`).join('')||'<tr><td colspan="4" style="text-align:center">Нет операций</td></tr>'}</tbody></table>`;
   }
 
   const win=window.open('','_blank','width=760,height=600');
@@ -8428,6 +8482,7 @@ function printAktSverki(){
   <h2>АКТ СВЕРКИ ВЗАИМНЫХ РАСЧЁТОВ</h2>
   <div class="meta">${COMPANY.name||'ООО «ММ Транспорт»'} и <b>${k.name}</b> (${typeLabel[k.type]||k.type}) · Период: <b>${period}</b>${k.phone?' · '+k.phone:''}</div>
   <div class="summary">${summaryHtml}</div>
+  ${catsHtml}${catsHtml?'<div style="font-weight:bold;margin:4px 0">Подробно по датам</div>':''}
   ${tableHtml}
   <div class="sign">
     <div><div class="line">От ${COMPANY.name||'ММ Транспорт'}: _____________</div></div>
@@ -8850,7 +8905,7 @@ function renderFleetHistory(){
     <div class="bs-card"><div class="bsl">Начислено за период</div><div class="bsv red">${fmtN(pCharged)}</div></div>
     <div class="bs-card"><div class="bsl">Оплачено за период</div><div class="bsv green">${fmtN(pPaid)}</div></div>
     <div class="bs-card"><div class="bsl">Общий долг</div><div class="bsv ${totalBalance<0?'red':'green'}">${fmtN(Math.abs(totalBalance))}${totalBalance<0?' (долг)':' (+)'}</div></div>`;
-  const cats={reversal:'↩ Отмена',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',opening:'Нач. остаток',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
   // Начисления/возвраты по ТИР и ДОЗВОЛУ редактируются/удаляются только через
   // "Откат передачи" на странице ТИР/Дозвол — иначе документ останется числиться
   // выданным, хотя начисление за него исчезнет (найдено аудитом 2026-07-16).
@@ -8888,7 +8943,7 @@ function printFleetHistory(){
   const pCharged=period.reduce((s,o)=>s+o.amount,0);
   const pPaid=period.reduce((s,o)=>s+o.paid,0);
   const totalBalance=(allOps.reduce((s,o)=>s+o.paid,0))-(allOps.reduce((s,o)=>s+o.amount,0));
-  const cats={reversal:'↩ Отмена',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',opening:'Нач. остаток',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',adjustment:'Корректировка','':''};
   const rows=period.map(o=>`<tr><td>${fmt(o.date)}</td><td>${o.type==='payment'?'Приход':o.type==='vacation'?'Отпуск':'Начисл.'}</td><td>${cats[o.cat]||''}</td><td>${o.desc||'—'}</td><td style="color:red">${o.amount>0?fmtN(o.amount):''}</td><td style="color:green">${o.paid>0?fmtN(o.paid):''}</td></tr>`).join('');
   const win=window.open('','_blank','width=720,height=560');
   win.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${name} — История</title>
@@ -11549,7 +11604,7 @@ function renderFinance(){
   if(fP) data=data.filter(f=>f.person===fP);
   if(fT) data=data.filter(f=>f.type===fT);
   if(fM) data=data.filter(f=>f.date.startsWith(fM));
-  const cats={reversal:'↩ Отмена',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',vacation:'Отпуск',adjustment:'Корректировка','':''};
+  const cats={reversal:'↩ Отмена',opening:'Нач. остаток',share_pay:'Оплата с доли',plan:'ПЛАН',tir:'ТИР',dozv:'ДОЗВОЛ',license:'Лиценз.',tax:'Налог',other:'Прочее','comp-tir':'Возврат ТИР','comp-dozv':'Возврат ДОЗВОЛ',vacation:'Отпуск',adjustment:'Корректировка','':''};
   const fleetLabel=f=>{ if(!f.fleetId) return ''; const u=FLEET.find(x=>x.id===f.fleetId); return u?`<br><span style="font-size:10px;color:var(--text3)">${u.label}</span>`:''; };
   document.getElementById('finance-tbody').innerHTML=data.map(f=>`<tr>
     <td>${fmt(f.date)}</td>
