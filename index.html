@@ -1044,6 +1044,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
         <button class="btn" onclick="openKassaPayoutModal()">💵 Выдача</button>
         <button class="btn" onclick="openModal('modal-kassa-transfer')">🔄 Перевод</button>
         <button class="btn" onclick="openBankRec()" title="Сверка Р/С с выпиской Капиталбанка (Excel)">🏦 Сверка с банком</button>
+        <button class="btn" onclick="openYearClose()" title="Закрыть год: остатки на 31.12 станут входящими следующего года, записи закрытого года запираются">🔒 Закрытие года</button>
         <button class="btn" onclick="openExchangeModal()" title="Обналичка / перечисление через контрагента или обмен валют">🔁 Обмен</button>
         <button class="btn" onclick="openWalletSettings()">⚙️ Кошельки</button>
       </div>
@@ -2319,6 +2320,13 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- ASMAF REGISTRY -->
+<div class="overlay" id="modal-yearclose">
+  <div class="modal" style="max-width:1000px;">
+    <div class="modal-head"><h3>🔒 Закрытие года</h3><span class="modal-close" onclick="closeModal('modal-yearclose')">×</span></div>
+    <div class="modal-body" id="yearclose-body"></div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal('modal-yearclose')">Закрыть окно</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-bankrec">
   <div class="modal" style="max-width:1100px;">
     <div class="modal-head"><h3>🏦 Сверка Р/С с выпиской банка</h3><span class="modal-close" onclick="closeModal('modal-bankrec')">×</span></div>
@@ -3650,7 +3658,7 @@ async function loadAllData() {
   const tables = ['companies','company_settings','kontragenty','people','person_docs','transport','fleet','trips','trip_legs',
     'trip_expenses','trip_payments','trip_surcharges','tirs','dozv','doz_planned','finance','kassa',
     'kassa_wallets','maintenance','waybills','poa','labor','telegram_links','driver_messages',
-    'owner_task_lists','owner_tasks','mm_owners','mm_share_alloc'];
+    'owner_task_lists','owner_tasks','mm_owners','mm_share_alloc','mm_year_close'];
   // Сервер отдаёт не больше 1000 строк за запрос — читаем частями, пока не заберём всё
   // (найдено 2026-12-03: начислений уже 554, +~100/мес — через несколько месяцев сайт
   // молча показывал бы неполные данные и неверные балансы).
@@ -3701,6 +3709,7 @@ async function loadAllData() {
   OWNERS = (byTable.mm_owners||[]).filter(o=>o.active!==false).sort((a,b)=>(a.sort_order||0)-(b.sort_order||0))
     .map(o=>({id:o.id, name:o.name, kontragentId:o.kontragent_id||'', isMain:!!o.is_main}));
   SHARE_ALLOC = (byTable.mm_share_alloc||[]).map(mapShareAlloc);
+  YEAR_CLOSE = byTable.mm_year_close||[];
   if (byTable.kassa_wallets.length) {
     KASSA_WALLETS = byTable.kassa_wallets.map(mapWalletFromDb);
     KASSA_INIT = {};
@@ -5662,15 +5671,18 @@ function monthsBetween(fromYm, toYm){
 // чтобы не заваливать старыми "долгами" тех, кто работает с системой давно)
 // до текущего включительно — ничего пропущенное больше не теряется молча.
 const PLAN_CHECK_START_YM='2026-08';
-function getPendingPlanFleets(){
+function getPendingPlanFleets(ignoreLock){
   const currentYm=todayStr.slice(0,7);
+  // закрытый год (0102) больше не напоминает: план за него вносится датой нового года
+  const lk=ignoreLock?'':yclLocked(), openYm=lk?`${+lk.slice(0,4)+1}-01`:'';
   const out=[];
   FLEET.forEach(f=>{
     if(f.active===false||f.planType!=='paid'||!(f.plan>0)) return;
     const kg=getFleetKontragent(f);
     if(!kg||kg.type!=='tenant') return;
     const startYm=f.createdAt?f.createdAt.slice(0,7):currentYm;
-    const from=startYm>PLAN_CHECK_START_YM?startYm:PLAN_CHECK_START_YM;
+    let from=startYm>PLAN_CHECK_START_YM?startYm:PLAN_CHECK_START_YM;
+    if(openYm&&from<openYm) from=openYm;
     if(from>currentYm) return;
     const missingMonths=monthsBetween(from,currentYm)
       .filter(ym=>!FINANCE.some(fin=>fin.fleetId===f.id&&fin.cat==='plan'&&(fin.date||'').slice(0,7)===ym));
@@ -8245,6 +8257,145 @@ function showKontragentHistory(id){
   document.getElementById('akt-to').value=`${y}-${String(now.getMonth()+1).padStart(2,'0')}`;
   openModal('modal-akt-sverki');
   renderAktSverki();
+}
+
+// ---- Закрытие года (0102, 2026-12-07) ----
+// Исмат закрывает год до 15 января следующего: база запирает записи с датой закрытого года
+// (кроме «Отменить» — встречная встаёт сегодняшней датой), снимок остатков на 31.12 =
+// входящий остаток следующего года. Забытое вносится датой нового года с пометкой «за YYYY».
+let YEAR_CLOSE=[], YCL_YEAR=null;
+function yclLocked(){ return YEAR_CLOSE.filter(r=>r.status==='closed').map(r=>`${r.year}-12-31`).sort().pop()||''; }
+function yclIsAdmin(){ return !!(CURRENT_PROFILE&&CURRENT_PROFILE.role==='company_admin'); }
+function yclWalletAt(w,end){
+  return (KASSA_INIT[w.id]||0)+KASSA.filter(k=>k.wallet===w.id&&k.date<=end).reduce((s,k)=>
+    s+((k.type==='income'||k.type==='trip_payment')?k.amount:(k.type==='expense'||k.type==='payout')?-k.amount:0),0);
+}
+function yclFinSigned(f){ return (f.type==='payment'||f.type==='vacation')?(f.paid||0):-(f.amount||0); }
+// состояние документа на дату end (как tirGetState/dozGetState, но по датам событий)
+function yclTirStateAt(t,end){
+  const le=d=>d&&d<=end;
+  if(!le(t.received)) return '';
+  if(le(t.returnedAsmaf)) return 'asmaf';
+  if(le(t.transferred)&&le(t.returnedOffice)) return 'office';
+  if(le(t.transferred)) return 'issued';
+  return 'free';
+}
+function yclDozStateAt(d,end){
+  const le=x=>x&&x<=end;
+  if(!le(d.received)) return '';
+  // использованный Е-ПЕРМИТ закрыт (как dozGetState); дата — closed, иначе возврат/выдача
+  if(le(d.closed)||(d.epermit&&d.used===true&&le(d.closed||d.returnedOffice||d.issued||d.received))) return 'closed';
+  if(le(d.returnedMt)) return 'mintrans';
+  if(le(d.issued)&&le(d.returnedOffice)) return 'office';
+  if(le(d.issued)) return 'issued';
+  return 'free';
+}
+function yclSnapshot(Y){
+  const end=`${Y}-12-31`;
+  const wallets=KASSA_WALLETS.map(w=>({id:w.id,name:w.name,currency:w.currency||'UZS',balance:Math.round(yclWalletAt(w,end)*100)/100}));
+  const kg={}, fl={};
+  FINANCE.filter(f=>f.date&&f.date<=end).forEach(f=>{
+    if(f.kontragentId) kg[f.kontragentId]=(kg[f.kontragentId]||0)+yclFinSigned(f);
+    if(f.fleetId) fl[f.fleetId]=(fl[f.fleetId]||0)+yclFinSigned(f);
+  });
+  const kontragents=Object.entries(kg).filter(([,b])=>Math.abs(b)>=1).map(([id,b])=>{const k=KONTRAGENTY.find(x=>x.id===id)||{};return {id,name:k.name||'?',type:k.type||'',balance:Math.round(b)};})
+    .sort((a,b)=>a.name.localeCompare(b.name));
+  const fleet=Object.entries(fl).filter(([,b])=>Math.abs(b)>=1).map(([id,b])=>{const f=FLEET.find(x=>x.id===id)||{};return {id,label:f.label||'?',balance:Math.round(b)};})
+    .sort((a,b)=>a.label.localeCompare(b.label));
+  const tir={free:0,issued:0,office:0,asmaf:0}, tirOpen=[];
+  TIRS.forEach(t=>{const st=yclTirStateAt(t,end); if(!st) return; tir[st]++; if(st!=='asmaf') tirOpen.push({id:t.id,num:t.num,state:st,person:t.person||'',plate:t.plate||''});});
+  const dozv={}, dozOpen=[];
+  DOZV.forEach(d=>{const st=yclDozStateAt(d,end); if(!st) return; const c=d.country||'?'; dozv[c]=dozv[c]||{free:0,issued:0,office:0,mintrans:0,closed:0}; dozv[c][st]++;
+    if(st==='free'||st==='issued'||st==='office') dozOpen.push({id:d.id,num:d.num,country:c,state:st,person:d.person||'',plate:d.plate||''});});
+  return {year:Y, end, made_at:new Date().toISOString(), wallets, kontragents, fleet, docs:{tir, tirOpen, dozv, dozOpen}};
+}
+// что проверить перед закрытием (ничего не запрещает — только показывает)
+function yclChecklist(Y){
+  const end=`${Y}-12-31`, out=[];
+  const plan=getPendingPlanFleets(true).map(p=>({...p,missingMonths:p.missingMonths.filter(m=>m<=`${Y}-12`)})).filter(p=>p.missingMonths.length);
+  out.push({ok:!plan.length, label:'План начислен за все месяцы', items:plan.map(p=>`${p.kg.name} — ${p.fleet.label}: ${p.missingMonths.map(m=>monthLabelFromDateStr(m+'-01')).join(', ')}`)});
+  const tirNoCharge=TIRS.filter(t=>t.transferred&&t.transferred<=end&&t.transferred.slice(0,4)===String(Y)&&!FINANCE.some(f=>f.cat==='tir'&&!f.cancelled&&(f.desc||'').includes(`ТИР ${t.num} (`)));
+  out.push({ok:!tirNoCharge.length, label:'Выданные ТИР начислены', items:tirNoCharge.map(t=>`ТИР ${t.num} — ${t.person||'?'} ${t.plate||''}, выдан ${fmt(t.transferred)}`)});
+  const dozNoCharge=DOZV.filter(d=>d.issued&&d.issued<=end&&d.issued.slice(0,4)===String(Y)&&!FINANCE.some(f=>f.cat==='dozv'&&!f.cancelled&&(f.desc||'').includes(`Дозвол ${d.num} (`)));
+  out.push({ok:!dozNoCharge.length, label:'Выданные дозволы начислены', items:dozNoCharge.map(d=>`Дозвол ${d.num} (${d.country||'?'}) — ${d.person||'?'} ${d.plate||''}, выдан ${fmt(d.issued)}`)});
+  const bankDec=KASSA.filter(k=>k.wallet==='bank'&&k.date>=`${Y}-12-01`&&k.date<=end&&!k.cancelled&&k.cat!=='reversal'&&!k.bankRef);
+  out.push({ok:!bankDec.length, label:'Р/С за декабрь сверен с банком', items:bankDec.length?[`${bankDec.length} записей Р/С за декабрь не связаны с выпиской — Касса → «🏦 Сверка с банком»`]:[]});
+  const neg=KASSA_WALLETS.filter(w=>yclWalletAt(w,end)<-0.5);
+  out.push({ok:!neg.length, label:'Нет кошельков в минусе', items:neg.map(w=>`${w.name}: ${fmtN(yclWalletAt(w,end))}`)});
+  const trips=TRIPS.filter(t=>t.loadDate&&t.loadDate<=end&&t.status!=='done');
+  out.push({ok:true, info:true, label:`Незавершённые рейсы перейдут в ${Y+1} год (${trips.length})`, items:trips.map(t=>`${fmt(t.loadDate)} — ${(t.legs||[]).map(l=>l.from+'→'+l.to).join(', ')||'рейс'}`)});
+  return out;
+}
+async function openYearClose(){
+  const now=new Date().getFullYear();
+  if(YCL_YEAR==null) YCL_YEAR=now-1;
+  const res=await sbClient.from('mm_year_close').select('*').order('year');
+  if(!res.error) YEAR_CLOSE=res.data||[];
+  openModal('modal-yearclose'); renderYearClose();
+}
+function yclSetYear(y){ YCL_YEAR=y; renderYearClose(); }
+function renderYearClose(){
+  const el=document.getElementById('yearclose-body'); if(!el) return;
+  const now=new Date().getFullYear(), Y=YCL_YEAR;
+  const years=[]; for(let y=2026;y<=now;y++) years.push(y);
+  const rec=YEAR_CLOSE.find(r=>r.year===Y), closed=rec&&rec.status==='closed';
+  const snap=closed?rec.snapshot:yclSnapshot(Y);
+  const lockedThrough=yclLocked();
+  const head=`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">${years.map(y=>{const r=YEAR_CLOSE.find(x=>x.year===y);
+    return `<button class="btn ${y===Y?'primary':''}" onclick="yclSetYear(${y})">${y}${r&&r.status==='closed'?' 🔒':''}</button>`;}).join('')}</div>`;
+  let status;
+  if(closed) status=`<div class="tag green" style="font-size:13px;padding:6px 10px;">🔒 ${Y} год закрыт ${fmt((rec.closed_at||'').slice(0,10))}. Записи с датой ${Y} года изменить нельзя — забытое вносите датой ${Y+1} года с пометкой «за ${Y}». Отменять старые записи можно (встречная запись — сегодняшней датой).</div>`;
+  else if(Y>=now) status=`<div class="tag amber" style="font-size:13px;padding:6px 10px;">${Y} год ещё идёт — ниже предварительный вид. Закрыть можно после 31.12.${Y} (до 15 января).</div>`;
+  else status=`<div class="tag amber" style="font-size:13px;padding:6px 10px;">${Y} год не закрыт${rec&&rec.status==='reopened'?' (открыт обратно: '+escapeHtml(rec.reopen_reason||'')+')':''}. Закройте до 15.01.${Y+1}.</div>`;
+  const checks=closed?'':`<div class="section-title" style="margin-top:14px;">Проверка перед закрытием</div>`+yclChecklist(Y).map(c=>`
+    <div style="margin:6px 0;"><b>${c.info?'ℹ️':c.ok?'✅':'⚠️'} ${c.label}</b>${c.items.length?`<div style="font-size:12px;color:var(--text2);margin:3px 0 0 22px;max-height:120px;overflow:auto;">${c.items.slice(0,60).map(escapeHtml).join('<br>')}${c.items.length>60?'<br>… ещё '+(c.items.length-60):''}</div>`:''}</div>`).join('');
+  const sumKg=snap.kontragents.reduce((s,k)=>s+k.balance,0);
+  const tbl=(rows,cols)=>`<table class="tbl" style="font-size:12px;"><thead><tr>${cols.map(c=>`<th${c.r?' style="text-align:right"':''}>${c.h}</th>`).join('')}</tr></thead><tbody>${rows.join('')||`<tr><td colspan="${cols.length}" style="color:var(--text3)">—</td></tr>`}</tbody></table>`;
+  const stLbl={free:'на складе',issued:'у водителя',office:'в офисе',asmaf:'сдан',mintrans:'сдан',closed:'закрыт'};
+  const snapHtml=`<div class="section-title" style="margin-top:14px;">Остатки на 31.12.${Y}${closed?' (снимок при закрытии)':''} — входящий остаток ${Y+1} года</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start;">
+      <div><b>Кошельки</b>${tbl(snap.wallets.map(w=>`<tr><td>${escapeHtml(w.name)}</td><td style="text-align:right;font-family:var(--mono)">${fmtN(w.balance)}${w.currency==='USD'?' $':''}</td></tr>`),[{h:'Кошелёк'},{h:'Остаток',r:1}])}
+        <b style="display:block;margin-top:10px;">Документы</b>
+        <div style="font-size:12px;">ТИР: на складе ${snap.docs.tir.free}, у водителей ${snap.docs.tir.issued}, в офисе (не сданы в АСМАП) ${snap.docs.tir.office}</div>
+        <div style="font-size:12px;">Дозволы: ${Object.entries(snap.docs.dozv).filter(([,v])=>v.free+v.issued+v.office>0).map(([c,v])=>`${escapeHtml(c)} — склад ${v.free}, у водит. ${v.issued}, офис ${v.office}`).join('; ')||'нет на руках'}</div>
+        <div style="font-size:11px;color:var(--text3);margin-top:3px;">Дозволы ${Y} года действуют до 31.01.${Y+1}.</div>
+        ${snap.docs.tirOpen.filter(t=>t.state==='issued').length?`<div style="font-size:12px;margin-top:4px;">ТИР у водителей: ${snap.docs.tirOpen.filter(t=>t.state==='issued').map(t=>`${escapeHtml(t.num)} (${escapeHtml(t.person)})`).join(', ')}</div>`:''}
+      </div>
+      <div><b>Контрагенты</b> <span style="font-size:11px;color:var(--text3);">минус — долг перед ММ</span>
+        <div style="max-height:320px;overflow:auto;">${tbl(snap.kontragents.map(k=>`<tr><td>${escapeHtml(k.name)}</td><td style="text-align:right;font-family:var(--mono);color:${k.balance<0?'var(--red)':'var(--green)'}">${fmtN(k.balance)}</td></tr>`),[{h:'Контрагент'},{h:'Остаток',r:1}])}</div>
+        <div style="font-size:12px;margin-top:4px;">Итого: <b>${fmtN(sumKg)}</b></div></div>
+    </div>`;
+  const admin=yclIsAdmin();
+  const btns=closed?(admin&&rec.year===Number((lockedThrough||'0').slice(0,4))?`<button class="btn" onclick="yclReopen(${Y})" title="Крайний случай — с причиной, попадёт в «Журнал изменений»">🔓 Открыть год обратно</button>`:'')
+    :(admin&&Y<now?`<button class="btn primary" onclick="yclClose(${Y})">🔒 Закрыть ${Y} год</button>`:'');
+  el.innerHTML=head+status+checks+snapHtml+`<div style="display:flex;gap:8px;margin-top:14px;">${btns}<button class="btn" onclick="yclPrint(${Y})">🖨 Печать остатков</button></div>`;
+}
+async function yclClose(Y){
+  const warn=yclChecklist(Y).filter(c=>!c.ok&&!c.info).map(c=>'• '+c.label);
+  if(!confirm(`Закрыть ${Y} год?\n\nПосле закрытия записи с датой ${Y} года нельзя будет добавить, изменить или удалить. Остатки на 31.12.${Y} станут входящими для ${Y+1} года.`+(warn.length?`\n\n⚠️ Не всё проверено:\n${warn.join('\n')}\n\nВсё равно закрыть?`:''))) return;
+  const res=await sbClient.rpc('mm_year_close',{p_year:Y, p_snapshot:yclSnapshot(Y)});
+  if(res.error){ alert('Не удалось закрыть год: '+res.error.message); return; }
+  YEAR_CLOSE=YEAR_CLOSE.filter(r=>r.year!==Y).concat(res.data);
+  renderYearClose(); toast(`🔒 ${Y} год закрыт`);
+}
+async function yclReopen(Y){
+  const reason=prompt(`Открыть ${Y} год обратно — крайний случай.\nОбычно забытое вносится датой ${Y+1} года.\n\nПричина (обязательно):`);
+  if(!reason||!reason.trim()) return;
+  const res=await sbClient.rpc('mm_year_reopen',{p_year:Y, p_reason:reason.trim()});
+  if(res.error){ alert('Не удалось: '+res.error.message); return; }
+  YEAR_CLOSE=YEAR_CLOSE.filter(r=>r.year!==Y).concat(res.data);
+  renderYearClose(); toast(`${Y} год открыт — после исправлений закройте его снова`);
+}
+function yclPrint(Y){
+  const rec=YEAR_CLOSE.find(r=>r.year===Y&&r.status==='closed'); const s=rec?rec.snapshot:yclSnapshot(Y);
+  const row=(a,b)=>`<tr><td>${escapeHtml(a)}</td><td style="text-align:right">${b}</td></tr>`;
+  printHtmlDoc(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Остатки на 31.12.${Y}</title><style>body{font-family:'Times New Roman',serif;margin:12mm;font-size:10pt}
+    h2{text-align:center;font-size:13pt;margin:0 0 4px}table{width:100%;border-collapse:collapse;margin-bottom:10px}td,th{border:1px solid #999;padding:3px 6px}th{background:#eee}</style></head><body>
+    <h2>Остатки на 31.12.${Y} — входящие ${Y+1} года</h2><div style="text-align:center;margin-bottom:8px">${escapeHtml(COMPANY.name||'')} · ${rec?'год закрыт '+fmt((rec.closed_at||'').slice(0,10)):'предварительно (год не закрыт)'}</div>
+    <table><tr><th>Кошелёк</th><th>Остаток</th></tr>${s.wallets.map(w=>row(w.name,fmtN(w.balance)+(w.currency==='USD'?' $':''))).join('')}</table>
+    <table><tr><th>Контрагент (минус — долг перед ММ)</th><th>Остаток</th></tr>${s.kontragents.map(k=>row(k.name,fmtN(k.balance))).join('')}</table>
+    <table><tr><th>Документ на руках</th><th>Где</th></tr>${s.docs.tirOpen.map(t=>row('ТИР '+t.num,({free:'склад',issued:'у '+t.person,office:'офис'})[t.state]||t.state)).join('')}${s.docs.dozOpen.map(d=>row('Дозвол '+d.num+' ('+d.country+')',({free:'склад',issued:'у '+d.person,office:'офис'})[d.state]||d.state)).join('')}</table>
+    </body></html>`);
 }
 
 // ---- Акт сверки арендатора/водителя: таблички по категориям (2026-12-07) ----
