@@ -442,7 +442,10 @@ async function findRequest(a: any, d: SupabaseClient, create: boolean) {
   if (ex && ex.length) return ex[0];
   if (!create) throw new Error(`нет заявки ${route.name} на ${dmy(a.loading_date)}`);
   const n = Math.max(a.plates?.length || 0, a.trucks || 0, 1);
-  const { data, error } = await d.from('ak_requests').insert({ route_id: route.id, loading_date: a.loading_date, trucks_ordered: n, price_cur: route.kind === 'local' ? 'UZS' : 'USD', bot_pending: true }).select().single();
+  // срок оплаты заводом — из настроек (как в форме заявки на сайте), а не из умолчания таблицы
+  const { data: fs } = await db.from('ak_settings').select('value').eq('key', 'factory').maybeSingle();
+  const payDays = Number(fs?.value?.payment_days) || 90;
+  const { data, error } = await d.from('ak_requests').insert({ route_id: route.id, loading_date: a.loading_date, trucks_ordered: n, price_cur: route.kind === 'local' ? 'UZS' : 'USD', payment_days: payDays, bot_pending: true }).select().single();
   if (error) throw error;
   return data;
 }
