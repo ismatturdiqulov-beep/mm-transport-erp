@@ -459,6 +459,8 @@ RENDER.overview = () => {
   if (noCarrier.length) issues.push(['red', `Рейсы без перевозчика: ${noCarrier.length}`, 'trips']);
   const transit = S.movements.filter((m) => m.status === 'in_transit' && !S.reversedIds.has(m.id));
   if (transit.length) issues.push(['amber', `Передачи наличных «в пути» (не подтверждено получение): ${transit.length}`, 'money']);
+  const holds = holdOpen();
+  if (holds.length) issues.push(['amber', `Бронь у контрагентов — ждём наличные: ${holds.map((h) => `${h.counterparty || '—'} ${fmtMoney(holdRest(h), 'UZS')}`).join('; ')}`, 'money']);
   const intlNoOf = active.filter((r) => r.kind === 'international' && !r.oformlenie_minor);
   if (intlNoOf.length) issues.push(['amber', `Международные заявки без оформления: ${intlNoOf.map((r) => r.number || 'черновик ' + fmtDate(r.loading_date)).join(', ')}`, 'requests']);
   if (!opening.locked) issues.push(['amber', 'Стартовые остатки ещё не зафиксированы', 'opening']);
@@ -487,10 +489,20 @@ RENDER.overview = () => {
 function walletCards() {
   return `<div class="stat-grid fill" style="margin-bottom:0;">${S.wallets.map((w) => {
     const b = S.balances.find((x) => x.wallet_id === w.id) || {};
+    if (w.kind === 'hold') {
+      if (!N(b.balance_minor)) return '';
+      const n = holdOpen().length;
+      return `<div class="stat click" style="border-color:#f0d48a;" onclick="S.mvWallet='hold_uzs';go('money')"><div class="sl">${esc(w.name)}</div><div class="sv">${fmtMoney(b.balance_minor || 0, w.currency)}</div>
+        <div class="ss">${n} бронь(и) — нажмите «Получено», когда наличные на руках</div></div>`;
+    }
     return `<div class="stat"><div class="sl">${esc(w.name)}</div><div class="sv">${fmtMoney(b.balance_minor || 0, w.currency)}</div>
       <div class="ss">${b.in_transit_minor ? 'в пути: ' + fmtMoney(b.in_transit_minor, w.currency) : '&nbsp;'}</div></div>`;
   }).join('')}</div>`;
 }
+// Бронь наличных у контрагента: перевод Р/С → hold_uzs; получения связаны с ней полем hold_id.
+const holdIsRes = (m) => m.to_wallet === 'hold_uzs' && m.kind === 'transfer' && !m.hold_id;
+const holdRest = (h) => N(h.amount_in_minor) - S.movements.filter((c) => c.hold_id === h.id && !S.reversedIds.has(c.id)).reduce((a, c) => a + N(c.amount_out_minor), 0);
+const holdOpen = () => S.movements.filter((m) => holdIsRes(m) && !S.reversedIds.has(m.id) && holdRest(m) > 0);
 
 // ================= ПЕРЕВОЗЧИКИ =================
 RENDER.dirs = () => {
@@ -812,7 +824,7 @@ function editOpening(kind, id) {
   const x = id ? S.opening.find((r) => r.id === id) : null;
   const curs = k.cur || ['UZS', 'USD'];
   let who = '';
-  if (kind === 'wallet') who = field({ k: 'wallet_id', label: 'Кошелёк', type: 'select', opts: Object.fromEntries(S.wallets.map((w) => [w.id, w.name])), val: x && x.wallet_id, req: true });
+  if (kind === 'wallet') who = field({ k: 'wallet_id', label: 'Кошелёк', type: 'select', opts: Object.fromEntries(S.wallets.filter((w) => w.kind !== 'hold').map((w) => [w.id, w.name])), val: x && x.wallet_id, req: true });
   if (kind === 'carrier_debt') who = field({ k: 'carrier_id', label: 'Перевозчик', type: 'select', opts: carrierOpts(), val: x && x.carrier_id, req: true });
   if (kind === 'partner_share' || kind === 'partner_help') who = field({ k: 'partner_key', label: 'Партнёр', type: 'select', opts: LBL.partner, val: x && x.partner_key, req: true });
   openModal(`<h3>${esc(k.title)} — ${x ? 'изменить' : 'добавить'}</h3>
@@ -844,7 +856,7 @@ function addCorrection(kind) {
   const k = OPENING_KINDS.find((x) => x.kind === kind);
   const curs = k.cur || ['UZS', 'USD'];
   let who = '';
-  if (kind === 'wallet') who = field({ k: 'wallet_id', label: 'Кошелёк', type: 'select', opts: Object.fromEntries(S.wallets.map((w) => [w.id, w.name])), req: true });
+  if (kind === 'wallet') who = field({ k: 'wallet_id', label: 'Кошелёк', type: 'select', opts: Object.fromEntries(S.wallets.filter((w) => w.kind !== 'hold').map((w) => [w.id, w.name])), req: true });
   if (kind === 'carrier_debt') who = field({ k: 'carrier_id', label: 'Перевозчик', type: 'select', opts: carrierOpts(), req: true });
   if (kind === 'partner_share' || kind === 'partner_help') who = field({ k: 'partner_key', label: 'Партнёр', type: 'select', opts: LBL.partner, req: true });
   openModal(`<h3>✏️ Корректировка: ${esc(k.title)}</h3>
@@ -1434,6 +1446,7 @@ const OPS = [
   { id: 'carrier_payment', title: 'Оплата перевозчику', hint: 'С Р/С (комиссия банка добавится сама) или наличными из кассы.' },
   { id: 'cash_withdrawal', title: 'Снятие наличных по чеку', hint: 'Р/С → касса сум. Комиссия 0,5% запишется сама.' },
   { id: 'via_counterparty', title: 'Наличные через контрагента', hint: 'Перевод с Р/С контрагенту, взамен наличные сумы или доллары. Контрагент — под реальным названием.' },
+  { id: 'hold', title: 'Бронь: перечислили контрагенту, наличные ещё не получили', hint: 'С Р/С списывается сразу (с комиссией банка), деньги лежат в «Бронь — у контрагентов». Когда получите — кнопка «Получено»: сумами и/или долларами, по любому курсу, остаток — комиссия контрагента.' },
   { id: 'exchange', title: 'Обмен валюты', hint: 'Сумы ↔ доллары между кассами. Курсовая разница к курсу ЦБ посчитается сама.' },
   { id: 'handover', title: 'Передача наличных', hint: 'От одного держателя другому. Пока получатель не подтвердил — деньги «в пути».' },
   { id: 'oformlenie_payment', title: 'Оплата оформления заводу', hint: 'По международным заявкам.' },
@@ -1443,7 +1456,7 @@ const OPS = [
   { id: 'income_other', title: 'Прочее поступление', hint: 'Любой другой приход в кошелёк.' },
   { id: 'expense', title: 'Расход (грузчики, брокер, нотариус, логист…)', hint: 'Откроется форма расхода.' },
 ];
-const walletOpts = (filter) => Object.fromEntries(S.wallets.filter((w) => w.active && (!filter || filter(w))).map((w) => [w.id, w.name]));
+const walletOpts = (filter) => Object.fromEntries(S.wallets.filter((w) => w.active && w.kind !== 'hold' && (!filter || filter(w))).map((w) => [w.id, w.name]));
 const mvWhere = (m) => {
   const c = carrierById(m.carrier_id), r = reqById(m.request_id), t = tripById(m.trip_id);
   return [c && esc(c.name), t && `<span class="mono">${esc(plates(t))}</span>`, r && 'заявка ' + esc(reqLabel(r)),
@@ -1461,13 +1474,13 @@ RENDER.money = () => {
     const wf = walletById(m.from_wallet), wt = walletById(m.to_wallet);
     return `<tr class="${rev || m.kind === 'reversal' ? 'off' : ''}">
       <td style="white-space:nowrap;">${fmtDate(m.op_date)}</td>
-      <td>${esc(MV_KIND[m.kind])}${m.status === 'in_transit' && !rev ? ' <span class="tag amber">в пути</span>' : ''}${rev ? ' <span class="tag red">отменена</span>' : ''}
+      <td>${esc(MV_KIND[m.kind])}${m.status === 'in_transit' && !rev ? ' <span class="tag amber">в пути</span>' : ''}${holdIsRes(m) && !rev ? (holdRest(m) > 0 ? ` <span class="tag amber">бронь · ждём ${fmtMoney(holdRest(m), 'UZS')}</span>` : ' <span class="tag">бронь закрыта</span>') : ''}${rev ? ' <span class="tag red">отменена</span>' : ''}
         <div class="muted">${wf ? esc(wf.name) : 'извне'} → ${wt ? esc(wt.name) : 'наружу'}</div></td>
       <td>${mvWhere(m)}${m.note ? `<div class="muted">${esc(m.note)}</div>` : ''}</td>
       <td class="num">${m.amount_out_minor ? fmtMoney(m.amount_out_minor, m.cur_out) : ''}</td>
       <td class="num">${fmtMoney(m.amount_in_minor, m.cur_in)}${m.fx_rate ? `<div class="muted">курс ${fmtRate(m.fx_rate)}</div>` : ''}</td>
       <td style="font-size:11.5px;">${ls.map((l) => `${esc(LOSS_KIND[l.kind])}: ${fmtMoney(l.amount_minor, m.cur_out)}`).join('<br>')}</td>
-      <td style="white-space:nowrap;">${canEdit() && m.status === 'in_transit' && !rev ? `<button class="btn small" onclick="confirmMv('${m.id}')">Получено</button> ` : ''}
+      <td style="white-space:nowrap;">${canEdit() && m.status === 'in_transit' && !rev ? `<button class="btn small" onclick="confirmMv('${m.id}')">Получено</button> ` : ''}${canEdit() && holdIsRes(m) && !rev && holdRest(m) > 0 ? `<button class="btn small primary" onclick="openHoldReceive('${m.id}')">Получено</button> ` : ''}
         ${canEdit() && m.kind !== 'reversal' && !rev ? `<button class="btn small" onclick="reverseMv('${m.id}')">Отменить</button>` : ''}</td></tr>`;
   }).join('');
   return `<h1>Кошельки и движения${roBadge()}</h1>
@@ -1520,6 +1533,11 @@ function openOp(op, preset = {}) {
         field({ k: 'counterparty', label: 'Контрагент (реальное название)', req: true }),
         field({ k: 'amount_out', label: 'Переведено с Р/С, сум', type: 'money', req: true, hint: 'Сумма платёжки; комиссия банка добавится сама.' }),
         field({ k: 'amount_in', label: 'Получено наличными (в валюте кассы)', type: 'money', req: true }), losses());
+      break;
+    case 'hold':
+      F.push(field({ k: 'counterparty', label: 'Контрагент (реальное название)', req: true }),
+        field({ k: 'amount_out', label: 'Переведено с Р/С, сум', type: 'money', req: true, hint: 'Сумма платёжки; комиссия банка добавится сама.' }),
+        field({ k: 'pay_way', label: 'Как списано с расчётного счёта', type: 'select', opts: PAY_WAY, val: 'order', full: true }));
       break;
     case 'exchange':
       F.push(field({ k: 'from_wallet', label: 'Из кассы', type: 'select', opts: walletOpts(cash) }),
@@ -1575,7 +1593,7 @@ function openOp(op, preset = {}) {
     document.getElementById('f_from_wallet').addEventListener('change', refill);
     document.getElementById('f_trip_id').addEventListener('change', refill);
   }
-  onModalInput(() => { payWaySync(val('from_wallet')); opPreview(op); });
+  onModalInput(() => { payWaySync(op === 'hold' ? 'rs' : val('from_wallet')); opPreview(op); });
 }
 const PAY_WAY = { order: 'Платёжное поручение (комиссия 0,1% + 1 120 — посчитается сама)', bank_debit: 'Списано банком (без комиссии)' };
 function payWayFields(preset = {}) {
@@ -1615,11 +1633,13 @@ function opParams(op) {
   const money = (k) => { const s = val(k); if (!s) return null; const n = parseMoney(s); return Number.isNaN(n) ? NaN : n; };
   p.kind = { via_counterparty: 'transfer', exchange: 'transfer' }[op] || op;
   if (op === 'via_counterparty') p.from_wallet = 'rs';
+  if (op === 'hold') { p.kind = 'transfer'; p.from_wallet = 'rs'; p.to_wallet = 'hold_uzs'; }
   for (const k of ['from_wallet', 'to_wallet', 'carrier_id', 'trip_id', 'request_id', 'partner_key', 'counterparty']) {
     const el = document.getElementById('f_' + k); if (el && el.value) p[k] = el.value.trim();
   }
   p.amount_in = money('amount_in');
   const out = money('amount_out'); if (out !== null) p.amount_out = out;
+  if (op === 'hold') { p.amount_in = p.amount_out ?? null; if (val('pay_way') === 'bank_debit') p.bank_debit = true; }
   p.losses = [['third_party_fee', 'loss_third'], ['cash_delivery', 'loss_delivery'], ['other', 'loss_other']]
     .map(([kind, k]) => ({ kind, amount: money(k) })).filter((l) => l.amount);
   if (op === 'handover') p.in_transit = !val('received');
@@ -1692,7 +1712,12 @@ function submitOp(op) {
   if (Number.isNaN(p.amount_out)) return toast('Сумма списания — число', true);
   if (p.losses.some((l) => Number.isNaN(l.amount))) return toast('Потери и комиссия — числа', true);
   if (p.from_wallet && p.to_wallet && p.from_wallet === p.to_wallet) return toast('Кошельки «откуда» и «куда» совпадают', true);
-  if (op === 'via_counterparty' && !p.counterparty) return toast('Укажите контрагента', true);
+  if ((op === 'via_counterparty' || op === 'hold') && !p.counterparty) return toast('Укажите контрагента', true);
+  if (op === 'hold') return saving(async () => {
+    const { data, error } = await sb.rpc('ak_hold_create', { p: { op_date: p.op_date, amount_out: p.amount_out, counterparty: p.counterparty, note: p.note, bank_debit: !!p.bank_debit } });
+    if (error) throw error;
+    return data;
+  }, null, 'Бронь записана — когда получите наличные, нажмите «Получено»');
   const purpose = document.getElementById('purpose-box')?.style.display !== 'none' ? document.getElementById('purpose-text').textContent : '';
   if (purpose) p.note = ['Назначение: ' + purpose, p.note].filter(Boolean).join(' · ');
   saving(async () => {
@@ -1707,6 +1732,77 @@ async function reverseMv(id) {
   if (!reason) return;
   try { const { error } = await sb.rpc('ak_reverse_movement', { p_id: id, p_reason: reason }); if (error) throw error; await reload(); toast('Запись отменена'); }
   catch (e) { toast(humanError(e), true); }
+}
+// «Получено» по брони: сумами и/или долларами (курс контрагента), остаток — комиссия контрагента.
+function openHoldReceive(id) {
+  const h = S.movements.find((m) => m.id === id); if (!h) return;
+  const rest = holdRest(h);
+  const cashW = (cur) => walletOpts((w) => w.kind === 'cash' && w.currency === cur);
+  openModal(`<h3>Получено по брони</h3>
+  <div class="hint" style="margin:-8px 0 12px;">${esc(h.counterparty || '')} · перечислено ${fmtDate(h.op_date)}: ${fmtMoney(h.amount_in_minor, 'UZS')} · <b>ждём ещё ${fmtMoney(rest, 'UZS')}</b>. Можно получать частями.</div>
+  <div class="grid2">
+    ${field({ k: 'op_date', label: 'Дата получения', type: 'date', val: todayIso(), req: true })}<div></div>
+    ${field({ k: 'uzs_wallet', label: 'Сумы — в кассу', type: 'select', opts: cashW('UZS') })}
+    ${field({ k: 'uzs_amount', label: 'Получено сумами', type: 'money', hint: 'Пусто — сумами не получали.' })}
+    ${field({ k: 'usd_wallet', label: 'Доллары — в кассу', type: 'select', opts: cashW('USD') })}
+    ${field({ k: 'usd_amount', label: 'Получено долларами', type: 'money', hint: 'Пусто — долларами не получали.' })}
+    ${field({ k: 'usd_rate', label: 'Курс контрагента (сум за $1)', type: 'money', hint: 'По какому курсу контрагент посчитал доллары. Курсовая разница к ЦБ посчитается сама.' })}<div></div>
+    ${field({ k: 'close', label: 'Это всё — остаток брони удержал контрагент (комиссия)', type: 'check', val: true, full: true, hint: 'Снимите галочку, если получили только часть и ждёте ещё.' })}
+    ${field({ k: 'loss_third', label: 'Комиссия контрагента', type: 'money' })}
+    ${field({ k: 'loss_delivery', label: 'Доставка наличных', type: 'money' })}
+    ${field({ k: 'loss_other', label: 'Прочие потери', type: 'money' })}
+    ${field({ k: 'note', label: 'Примечание', type: 'textarea', full: true })}
+  </div><div class="note" id="op-preview" style="margin-top:12px;"></div>
+  ${modalActions(`submitHoldReceive('${id}')`)}`);
+  onModalInput(() => holdPreview(id));
+  holdPreview(id);
+}
+function holdParams(id) {
+  const h = S.movements.find((m) => m.id === id), rest = holdRest(h);
+  const money = (k) => { const s = val(k); if (!s) return 0; const n = parseMoney(s); return Number.isNaN(n) ? NaN : n; };
+  const p = { op_date: val('op_date'), note: valOrNull('note'), close: !!val('close'),
+    uzs_wallet: val('uzs_wallet'), uzs_amount: money('uzs_amount'), usd_wallet: val('usd_wallet'), usd_amount: money('usd_amount'),
+    loss_delivery: money('loss_delivery'), loss_other: money('loss_other') };
+  const rate = money('usd_rate');   // в минорах: 12 900 сум → 1 290 000; $ в минорах × сум = сум в минорах
+  p.usd_cost = Number.isNaN(rate) || Number.isNaN(p.usd_amount) ? NaN : Math.round(p.usd_amount * rate / 100);
+  p.rate = rate;
+  p.loss_third = p.close ? rest - p.uzs_amount - p.usd_cost - p.loss_delivery - p.loss_other : money('loss_third');
+  return { p, rest };
+}
+function holdPreview(id) {
+  const box = document.getElementById('op-preview'); if (!box) return;
+  const { p, rest } = holdParams(id);
+  const third = document.getElementById('f_loss_third'); if (third) { third.disabled = p.close; if (p.close) third.value = Number.isNaN(p.loss_third) ? '' : minorToInput(p.loss_third); }
+  if ([p.uzs_amount, p.usd_amount, p.usd_cost, p.loss_third, p.loss_delivery, p.loss_other].some(Number.isNaN)) { box.innerHTML = 'Суммы и курс — числа.'; return; }
+  const lines = [];
+  if (p.uzs_amount) lines.push(`Сумами: <b>${fmtMoney(p.uzs_amount, 'UZS')}</b>`);
+  if (p.usd_amount) {
+    if (!p.rate) lines.push('<span style="color:var(--red);">Укажите курс контрагента для долларов.</span>');
+    else {
+      const cbu = rateOn(p.op_date);
+      lines.push(`Долларами: <b>${fmtMoney(p.usd_amount, 'USD')}</b> × ${fmtRate(p.rate / 100)} = ${fmtMoney(p.usd_cost, 'UZS')}` +
+        (cbu ? ` · курс ЦБ ${fmtRate(cbu.usd_uzs)}, курсовая разница: ${fmtMoney(p.usd_cost - Math.round(p.usd_amount * Number(cbu.usd_uzs)), 'UZS')}` : ' · <span style="color:var(--red);">нет курса ЦБ на эту дату</span>'));
+    }
+  }
+  const total = p.uzs_amount + p.usd_cost + p.loss_third + p.loss_delivery + p.loss_other;
+  if (p.loss_third) lines.push(`Комиссия контрагента: ${fmtMoney(p.loss_third, 'UZS')}`);
+  if (p.close && p.loss_third < 0) lines.push(`<span style="color:var(--red);">Получено больше остатка брони на ${fmtMoney(-p.loss_third, 'UZS')} — проверьте суммы и курс.</span>`);
+  else if (total > rest) lines.push(`<span style="color:var(--red);">Больше остатка брони (${fmtMoney(rest, 'UZS')}).</span>`);
+  else lines.push(p.close ? 'Бронь закроется полностью.' : `По брони останется ждать: <b>${fmtMoney(rest - total, 'UZS')}</b>`);
+  box.innerHTML = lines.join('<br>');
+}
+function submitHoldReceive(id) {
+  const { p } = holdParams(id);
+  if ([p.uzs_amount, p.usd_amount, p.usd_cost, p.loss_third, p.loss_delivery, p.loss_other].some(Number.isNaN)) return toast('Суммы и курс — числа', true);
+  if (!p.uzs_amount && !p.usd_amount) return toast('Укажите, сколько получено сумами и/или долларами', true);
+  if (p.usd_amount && !p.rate) return toast('Укажите курс контрагента для долларов', true);
+  if (p.loss_third < 0) return toast('Получено больше остатка брони — проверьте суммы и курс', true);
+  delete p.rate;
+  saving(async () => {
+    const { data, error } = await sb.rpc('ak_hold_receive', { p_hold: id, p });
+    if (error) throw error;
+    return data;
+  }, null, 'Получение записано');
 }
 async function confirmMv(id) {
   if (!confirm('Получатель подтвердил, что получил наличные?')) return;
@@ -1738,7 +1834,7 @@ RENDER.expenses = () => {
   <tbody>${body || '<tr><td colspan="7" class="empty">Расходов пока нет</td></tr>'}</tbody></table></div>`;
 };
 function editExpense(preset = {}) {
-  const payers = { ...Object.fromEntries(S.wallets.filter((w) => w.active).map((w) => ['w:' + w.id, w.name])), 'p:ismat': 'Лично Исмат (фин. помощь)', 'p:sarvar': 'Лично Сарвар (фин. помощь)' };
+  const payers = { ...Object.fromEntries(S.wallets.filter((w) => w.active && w.kind !== 'hold').map((w) => ['w:' + w.id, w.name])), 'p:ismat': 'Лично Исмат (фин. помощь)', 'p:sarvar': 'Лично Сарвар (фин. помощь)' };
   const reqs = S.requests.filter((r) => r.status !== 'cancelled').sort((a, b) => a.loading_date < b.loading_date ? 1 : -1).slice(0, 40);
   openModal(`<h3>Новый расход</h3>
   <div class="grid2">
