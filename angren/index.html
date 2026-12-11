@@ -1577,7 +1577,7 @@ function openOp(op, preset = {}) {
   F.push(field({ k: 'note', label: 'Примечание', type: 'textarea', full: true }));
   openModal(`<h3>${esc(o.title)}</h3><div class="hint" style="margin:-8px 0 12px;">${esc(o.hint)}</div>
     <div class="grid2">${F.join('')}</div><div class="note" id="op-preview" style="margin-top:12px;"></div>
-    <div id="purpose-box" class="card" style="display:none;margin:10px 0 0;padding:10px 12px;"><div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;"><b style="font-size:12.5px;">Назначение платежа для бухгалтера</b><span class="grow" style="flex:1;"></span><button class="btn small" type="button" onclick="copyPurpose()">Скопировать</button></div><div id="purpose-text" style="font-size:13px;line-height:1.45;user-select:all;"></div></div>
+    <div id="purpose-box" class="card" style="display:none;margin:10px 0 0;padding:10px 12px;"><div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;"><b style="font-size:12.5px;">Назначение платежа для бухгалтера</b><span class="grow" style="flex:1;"></span><button class="btn small" type="button" onclick="copyPurpose()">Скопировать</button></div><div id="purpose-text" style="font-size:13px;line-height:1.45;user-select:all;"></div><div id="purpose-warn" class="hint" style="color:var(--red);display:none;margin-top:6px;">У перевозчика не указан номер или дата договора — заполните в карточке перевозчика (Справочники → Перевозчики), иначе в назначении будут прочерки.</div></div>
     ${modalActions(`submitOp('${op}')`)}`);
   // перевозчик ↔ рейсы
   const cSel = document.getElementById('f_carrier_id'), tSel = document.getElementById('f_trip_id');
@@ -1658,14 +1658,19 @@ function paymentPurpose(t, amount, walletId) {
   const rest = tripPayDefaults(t, walletId).amount;
   const partial = rest != null && amount < rest;
   const scope = r.kind === 'local' ? 'междугородном' : 'международном';
-  return `${partial ? 'Частичная оплата' : 'Оплата'} за перевозку грузов автомобильным транспортом в ${scope} сообщении по маршруту: Ангрен - ${route} (АТС:${plate}, перевозка от ${date}).`;
+  const c = carrierById(t.carrier_id) || {};
+  const contract = `согласно договора № ${c.contract_no || '____'} от ${c.contract_date ? fmtDate(c.contract_date) : '__.__.____'} года`;
+  return `${partial ? 'Частичная оплата' : 'Оплата'} за перевозку грузов автомобильным транспортом в ${scope} сообщении по маршруту: Ангрен - ${route} (АТС:${plate}, перевозка от ${date}) ${contract}.`;
 }
+// Нет номера/даты договора у перевозчика рейса — предупредить под назначением.
+const purposeNoContract = (t) => { const c = carrierById(t && t.carrier_id) || {}; return !c.contract_no || !c.contract_date; };
 function updatePurpose(op, p) {
   const box = document.getElementById('purpose-box'); if (!box) return;
   const w = walletById(p.from_wallet), t = tripById(p.trip_id);
   const show = op === 'carrier_payment' && w && w.kind === 'bank' && t && p.amount_in > 0;
   box.style.display = show ? '' : 'none';
   document.getElementById('purpose-text').textContent = show ? paymentPurpose(t, p.amount_in, w.id) : '';
+  const warn = document.getElementById('purpose-warn'); if (warn) warn.style.display = show && purposeNoContract(t) ? '' : 'none';
 }
 async function copyPurpose() {
   const txt = document.getElementById('purpose-text').textContent;
