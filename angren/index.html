@@ -1660,7 +1660,7 @@ function paymentPurpose(t, amount, walletId) {
   const scope = r.kind === 'local' ? 'междугородном' : 'международном';
   const c = carrierById(t.carrier_id) || {};
   const contract = `согласно договора № ${c.contract_no || '____'} от ${c.contract_date ? fmtDate(c.contract_date) : '__.__.____'} года`;
-  return `${partial ? 'Частичная оплата' : 'Оплата'} за перевозку грузов автомобильным транспортом в ${scope} сообщении по маршруту: Ангрен - ${route} (АТС:${plate}, перевозка от ${date}) ${contract}.`;
+  return `${partial ? 'Частичная оплата' : 'Оплата'} за перевозку грузов автомобильным транспортом в ${scope} сообщении по маршруту: Ангрен - ${route} (АТС:${plate}, перевозка от ${date}${r.number ? `, заявка № ${r.number}` : ''}) ${contract}.`;
 }
 // Чего не хватает в карточке перевозчика рейса для сообщения бухгалтеру.
 const purposeMissing = (t) => { const c = carrierById(t && t.carrier_id) || {}; return [!c.inn && 'ИНН', (!c.contract_no || !c.contract_date) && 'номер или дата договора'].filter(Boolean); };
