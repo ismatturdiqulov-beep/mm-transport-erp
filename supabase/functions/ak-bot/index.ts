@@ -747,7 +747,7 @@ async function cmdReport(chatId: number) {
   const text = `📊 <b>Отчёт на ${dmy(today())}</b>\n\n<b>Кошельки</b>\n${lines.join('\n')}\n\n` +
     `🏭 Завод должен нам: <b>${money(Number(s.factory_debt_uzs || 0), 'UZS')}</b>\n` +
     `🚚 Мы должны перевозчикам: <b>${money(Number(s.carriers_debt_uzs || 0), 'UZS')}</b>${owe ? `\n↩️ Перевозчики должны нам: ${money(owe, 'UZS')}` : ''}\n` +
-    `📑 Должны заводу за оформление: <b>${money(Number(s.oformlenie_debt_usd || 0), 'USD')}</b>\n\n` +
+    `📑 Должны заводу за оформление: <b>${money(Number(s.oformlenie_debt_usd || 0), 'USD')}</b>\n` + otherDebtsLine(await otherDebtsTotal(s)) + '\n' +
     `⏰ К оплате сегодня и просрочено: ${p.now ? `<b>${money(p.now, 'UZS')}</b> (${p.nowCnt ? p.nowCnt + ' рейс.' : ''}${p.nowCnt && p.oldSum ? ' + ' : ''}${p.oldSum ? 'старые долги' : ''})` : 'нет'}${p.soon ? ` · на неделе ещё ${money(p.soon, 'UZS')}` : ''}\n` +
     gapLines(p) +
     (open ? `\n\n❓ Ждут подтверждения: ${open} — команда /voprosy` : '');
@@ -941,6 +941,42 @@ function addWorkdays(iso: string, n: number) {
 // ---------- кассовый разрыв (как на сайте, payPlan в angren/index.html — держать одинаковым) ----------
 // деньги во всех кошельках (USD по курсу ЦБ) + от завода в ближайший месяц (22 раб. дня)
 // − перевозчикам в ближайший месяц (включая рейсы, у которых срок ещё не определён).
+// «Прочие долги» — как плитка на сайте (otherDebts): неоплаченные постоянные расходы с fixed_costs[].since,
+// фин. помощь партнёрам (проект должен), НДС к уплате и налог на прибыль за вычетом оплат. Только итог (без
+// расшифровки: строка налога выдала бы прибыль — в ежедневных сообщениях прибыль не показываем).
+async function otherDebtsTotal(s: any): Promise<number> {
+  const t = today(), cur = t.slice(0, 7);
+  const [{ data: st }, { data: exps }, { data: fx }, { data: part }] = await Promise.all([
+    db.from('ak_settings').select('value').eq('key', 'fixed_costs').maybeSingle(),
+    db.from('ak_expenses').select('category, amount_minor, currency, exp_date, cancelled').eq('cancelled', false),
+    db.from('ak_fx_rates').select('rate_date, usd_uzs').lte('rate_date', t).order('rate_date', { ascending: true }),
+    db.rpc('ak_partners_core', { p_to: null }),
+  ]);
+  const rates = fx || [];
+  const rateOn = (d: string) => { let r = 0; for (const x of rates) if (x.rate_date <= d) r = Number(x.usd_uzs); return r; };
+  const rate = rateOn(t);
+  const usd = (a: number) => Math.round(a * rate);
+  const E = exps || [];
+  let total = 0;
+  for (const fc of (st?.value || []) as any[]) {
+    if (!fc.since) continue;
+    let months = 0;
+    for (let m = fc.since; m <= cur; ) { months++; const [y, mo] = m.split('-').map(Number); m = mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`; }
+    const paid = E.filter((e: any) => e.category === fc.category && e.exp_date.slice(0, 7) >= fc.since && Number(e.amount_minor) === Number(fc.amount) && e.currency === fc.currency).length;
+    const amt = Number(fc.amount) * Math.max(0, months - paid);
+    total += fc.currency === 'USD' ? usd(amt) : amt;
+  }
+  for (const p of Object.values((part?.partners || {}) as Record<string, any>)) {
+    const h = p.help_owed || {};
+    total += Math.max(0, Number(h.UZS || 0)) + usd(Math.max(0, Number(h.USD || 0)));
+  }
+  const paidOf = (cat: string) => E.filter((e: any) => e.category === cat).reduce((a: number, e: any) => a + (e.currency === 'USD' ? Math.round(Number(e.amount_minor) * (rateOn(e.exp_date) || rate)) : Number(e.amount_minor)), 0);
+  total += Math.max(0, Number(s?.vat_payable_uzs || 0) - paidOf('vat_payment'));
+  total += Math.max(0, Number(s?.tax_estimate_uzs || 0) - paidOf('profit_tax'));
+  return total;
+}
+const otherDebtsLine = (n: number) => `🧾 Прочие долги: <b>${money(n, 'UZS')}</b> (ЗП, банк, фин. помощь, НДС, налог)\n`;
+
 async function cashPlan() {
   const t = today(), week = addWorkdays(t, 5), month = addWorkdays(t, 22);
   const [{ data: bal }, { data: fx }, { data: lots }, { data: calc }, { data: reqs }, { data: carriers }, { data: rc }, { data: s }] = await Promise.all([
@@ -1220,7 +1256,7 @@ async function eveningReport(groupId: number) {
   const { count: botPend } = await db.from('ak_requests').select('id', { count: 'exact', head: true }).eq('bot_pending', true).neq('status', 'cancelled');
   const text = `🌙 <b>Итоги дня ${dmy(t)}</b>\n\n<b>Движение денег сегодня</b>\n${dayLines.join('\n') || '• не было'}\n\n<b>Кошельки</b>\n${wl.join('\n')}\n\n` +
     `🏭 Завод должен нам: ${money(Number(s?.factory_debt_uzs || 0), 'UZS')}\n🚚 Мы должны перевозчикам: ${money(Number(s?.carriers_debt_uzs || 0), 'UZS')}\n` +
-    `📑 Оформление заводу: ${money(Number(s?.oformlenie_debt_usd || 0), 'USD')}\n` +
+    `📑 Оформление заводу: ${money(Number(s?.oformlenie_debt_usd || 0), 'USD')}\n` + otherDebtsLine(await otherDebtsTotal(s)) +
     `⏰ К оплате перевозчикам сегодня и просрочено: ${p.now ? `${money(p.now, 'UZS')} (${p.nowCnt ? p.nowCnt + ' рейс.' : ''}${p.nowCnt && p.oldSum ? ' + ' : ''}${p.oldSum ? 'старые долги' : ''})` : 'нет'}${p.soon ? ` · на неделе ещё ${money(p.soon, 'UZS')}` : ''}
 ` + gapLines(p) +
     ((open || botPend) ? `\n\n❓ Ждут подтверждения: ${open || 0} в боте${botPend ? `, ${botPend} заявок — одобрение на сайте` : ''}. Подробно — кнопка «❓ Вопросы».` : '');
