@@ -1660,15 +1660,14 @@ function paymentPurpose(t, amount, walletId) {
   const scope = r.kind === 'local' ? 'междугородном' : 'международном';
   const c = carrierById(t.carrier_id) || {};
   const contract = `согласно договора № ${c.contract_no || '____'} от ${c.contract_date ? fmtDate(c.contract_date) : '__.__.____'} года`;
-  return `${partial ? 'Частичная оплата' : 'Оплата'} за перевозку грузов автомобильным транспортом в ${scope} сообщении по маршруту: Ангрен - ${route} (АТС:${plate}, перевозка от ${date}${r.number ? `, заявка № ${r.number}` : ''}) ${contract}.`;
+  return `${partial ? 'Частичная оплата' : 'Оплата'} за перевозку грузов автомобильным транспортом в ${scope} сообщении по маршруту: Ангрен - ${route} (АТС:${plate}, перевозка от ${date}${t.number ? `, заявка № ${t.number}` : ''}) ${contract}.`;
 }
 // Чего не хватает в карточке перевозчика рейса для сообщения бухгалтеру.
 const purposeMissing = (t) => { const c = carrierById(t && t.carrier_id) || {}; return [!c.inn && 'ИНН', (!c.contract_no || !c.contract_date) && 'номер или дата договора'].filter(Boolean); };
 // Сообщение бухгалтеру: заявка, фирма (ИНН), сумма, назначение платежа — копируется целиком.
 function accountantMessage(t, amount, walletId) {
   const c = carrierById(t.carrier_id) || {}, w = walletById(walletId) || {};
-  const r = reqById(t.request_id) || {};
-  return `Заявка: ${r.number ? '№ ' + r.number : 'черновик (без номера)'}
+  return `Заявка: ${t.number ? '№ ' + t.number : 'без номера (поставьте машину в лот)'}
 Фирма: ${c.name || '—'} (ИНН ${c.inn || 'не указан'})
 Сумма: ${fmtMoney(amount, w.currency || 'UZS')}
 
