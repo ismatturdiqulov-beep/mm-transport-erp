@@ -478,6 +478,7 @@ RENDER.overview = () => {
   <div class="card"><h2>Главные цифры</h2><div class="stat-grid fill" style="margin-bottom:0;">
     <div class="stat click" onclick="go('calc')"><div class="sl">Завод должен MM</div><div class="sv">${fmtMoney(all.factory_debt_uzs, 'UZS')}</div><div class="ss">Расчёты и долги →</div></div>
     <div class="stat click" onclick="go('calc')"><div class="sl">MM должна перевозчикам</div><div class="sv">${fmtMoney(all.carriers_debt_uzs, 'UZS')}</div><div class="ss">оформление заводу: ${fmtMoney(all.oformlenie_debt_usd, 'USD')}</div></div>
+    ${(() => { const od = otherDebts(); return `<div class="stat click" onclick="openOtherDebts()"><div class="sl">Прочие долги</div><div class="sv"${od.total > 0 ? ' style="color:var(--red);"' : ''}>${fmtMoney(od.total, 'UZS')}</div><div class="ss">ЗП, банк, фин. помощь, налоги — расшифровка →</div></div>`; })()}
     <div class="stat click" onclick="go('topay')"><div class="sl">К оплате сегодня и просрочено</div><div class="sv"${pp.now.length || pp.oldSum ? ' style="color:var(--red);"' : ''}>${fmtMoney(pp.sumUzs(pp.now) + pp.oldSum, 'UZS')}</div><div class="ss">${pp.now.length} рейс(ов)${pp.oldSum ? ' + старые долги' : ''} · на неделе ещё ${fmtMoney(pp.sumUzs(pp.soon), 'UZS')}</div></div>
     <div class="stat click" onclick="go('topay')"><div class="sl">Кассовый разрыв за месяц</div><div class="sv" style="color:${pp.gap < 0 ? 'var(--red)' : 'var(--green)'};">${fmtMoney(pp.gap, 'UZS')}</div><div class="ss">хватит ли денег на перевозчиков →</div></div>
   </div></div>
@@ -486,6 +487,49 @@ RENDER.overview = () => {
     <div class="stat click" onclick="go('trips')"><div class="sl">Машин в рейсах</div><div class="sv">${liveTrips.length}</div><div class="ss">${liveTrips.filter((t) => t.status === 'delivered').length} доставлено</div></div>
   </div>`;
 };
+// «Прочие долги» проекта (кроме перевозчиков и завода): неоплаченные постоянные расходы с месяца since,
+// фин. помощь партнёрам (проект должен), НДС к уплате и налог на прибыль за вычетом оплаченного. Всё в сумах,
+// доллары — по курсу ЦБ на сегодня. Каждая строка уменьшается сама, когда записана оплата.
+function otherDebts() {
+  const rate = Number((rateOn(todayIso()) || {}).usd_uzs || 0);
+  const toUzs = (amt, cur) => cur === 'USD' ? Math.round(N(amt) * rate) : N(amt);
+  const items = [];
+  const cur = monthKey(todayIso());
+  for (const fc of S.settings.fixed_costs || []) {
+    if (!fc.since) continue;
+    // сколько месяцев с since по текущий − сколько таких оплат записано с since (оплата за прошлый месяц,
+    // записанная позже, тоже засчитывается); неоплаченными считаются самые ранние месяцы
+    const mlist = [];
+    for (let m = fc.since; m <= cur; m = odNextMonth(m)) mlist.push(m);
+    const paidCnt = S.expenses.filter((e) => !e.cancelled && e.category === fc.category && monthKey(e.exp_date) >= fc.since && N(e.amount_minor) === N(fc.amount) && e.currency === fc.currency).length;
+    const months = mlist.slice(0, Math.max(0, mlist.length - paidCnt));
+    items.push({ label: fc.name, uzs: toUzs(N(fc.amount) * months.length, fc.currency), payKey: months.length ? fc.key : null,
+      detail: months.length ? `не оплачено: ${months.map(odMonthName).join(', ')} × ${fmtMoney(fc.amount, fc.currency)}` : 'оплачено' });
+  }
+  for (const [k, p] of Object.entries((S.partners || {}).partners || {})) {
+    const h = p.help_owed || {}, uzs = Math.max(0, N(h.UZS)), usd = Math.max(0, N(h.USD));
+    items.push({ label: `Фин. помощь — ${LBL.partner[k] || k}`, uzs: uzs + toUzs(usd, 'USD'),
+      detail: uzs || usd ? [uzs && fmtMoney(uzs, 'UZS'), usd && fmtMoney(usd, 'USD')].filter(Boolean).join(' + ') + ' — возврат: операция «Возврат финансовой помощи»' : 'проект ничего не должен' });
+  }
+  const paidOf = (cat) => S.expenses.filter((e) => !e.cancelled && e.category === cat).reduce((a, e) => a + (e.currency === 'USD' ? Math.round(N(e.amount_minor) * Number((rateOn(e.exp_date) || {}).usd_uzs || rate)) : N(e.amount_minor)), 0);
+  const all = S.sumAll || {};
+  const vat = N(all.vat_payable_uzs), vatPaid = paidOf('vat_payment');
+  items.push({ label: 'НДС к уплате', uzs: Math.max(0, vat - vatPaid), detail: `начислено ${fmtMoney(vat, 'UZS')} (местные перевозки), оплачено ${fmtMoney(vatPaid, 'UZS')} — оплата: расход «НДС (оплата)»` });
+  const tax = N(all.tax_estimate_uzs), taxPaid = paidOf('profit_tax');
+  items.push({ label: 'Налог на прибыль', uzs: Math.max(0, tax - taxPaid), detail: `начислено ${fmtMoney(tax, 'UZS')}${N(all.tax_estimate_part_uzs) ? ' (оценка 15%, пока не вписан фактический)' : ''}, оплачено ${fmtMoney(taxPaid, 'UZS')} — оплата: расход «Налог на прибыль»` });
+  return { items, total: items.reduce((a, x) => a + x.uzs, 0), rate };
+}
+const odNextMonth = (m) => { const [y, mo] = m.split('-').map(Number); return mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`; };
+const odMonthName = (m) => new Date(m + '-15').toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
+function openOtherDebts() {
+  const od = otherDebts();
+  openModal(`<h3>Прочие долги проекта</h3>
+  <div class="hint" style="margin:-8px 0 12px;">Кроме долгов перевозчикам и за оформление. Эти деньги уже не свободны — их нужно будет заплатить или вернуть.${od.rate ? ` Доллары пересчитаны по курсу ЦБ ${fmtRate(od.rate)}.` : ''}</div>
+  <div class="tbl-wrap"><table><thead><tr><th>Кому / за что</th><th class="num">Сумма, сум</th></tr></thead><tbody>
+  ${od.items.map((x) => `<tr${x.uzs ? '' : ' class="off"'}><td><b>${esc(x.label)}</b><div class="muted">${esc(x.detail)}</div></td><td class="num">${fmtMoney(x.uzs, 'UZS')}${x.payKey && canEdit() ? `<div><button class="btn small" onclick="closeModal();payFixed('${x.payKey}')">Оплатить</button></div>` : ''}</td></tr>`).join('')}
+  <tr><td><b>Итого</b></td><td class="num"><b>${fmtMoney(od.total, 'UZS')}</b></td></tr></tbody></table></div>
+  <div class="actions"><button class="btn" onclick="closeModal()">Закрыть</button></div>`);
+}
 function walletCards() {
   return `<div class="stat-grid fill" style="margin-bottom:0;">${S.wallets.map((w) => {
     const b = S.balances.find((x) => x.wallet_id === w.id) || {};
@@ -1849,7 +1893,7 @@ async function confirmMv(id) {
 // ================= РАСХОДЫ =================
 const EXP_CAT = {
   loaders: 'Грузчики', broker: 'Брокер', notary: 'Нотариус', logist_fee: 'Комиссия логиста',
-  accountant_salary: 'Зарплата бухгалтера', profit_tax: 'Налог на прибыль', other_fixed: 'Прочие постоянные', other: 'Прочее',
+  accountant_salary: 'Зарплата бухгалтера', profit_tax: 'Налог на прибыль', vat_payment: 'НДС (оплата)', other_fixed: 'Прочие постоянные', other: 'Прочее',
 };
 const paidByLabel = (e) => e.paid_by === 'wallet'
   ? esc((walletById((S.movements.find((m) => m.id === e.movement_id) || {}).from_wallet) || {}).name || 'кошелёк')

@@ -91,7 +91,7 @@ const PARTNER = { ismat: 'Исмат', sarvar: 'Сарвар' } as Record<string
 const WALLETS: Record<string, string> = { rs: 'Р/С', cash_uzs_ismat: 'Касса сум (Исмат)', cash_uzs_sarvar: 'Касса сум (Сарвар)', cash_usd_ismat: 'Касса $ (Исмат)', cash_usd_sarvar: 'Касса $ (Сарвар)' };
 const WCODE: Record<string, string> = { rs: 'rs', ui: 'cash_uzs_ismat', us: 'cash_uzs_sarvar', di: 'cash_usd_ismat', ds: 'cash_usd_sarvar', me: 'personal' };
 const WCODE_BACK = Object.fromEntries(Object.entries(WCODE).map(([k, v]) => [v, k]));
-const CAT: Record<string, string> = { loaders: 'Грузчики', broker: 'Брокер', notary: 'Нотариус', logist_fee: 'Комиссия логиста', accountant_salary: 'Зарплата бухгалтера', profit_tax: 'Налог на прибыль', other_fixed: 'Прочие постоянные', other: 'Прочее' };
+const CAT: Record<string, string> = { loaders: 'Грузчики', broker: 'Брокер', notary: 'Нотариус', logist_fee: 'Комиссия логиста', accountant_salary: 'Зарплата бухгалтера', profit_tax: 'Налог на прибыль', vat_payment: 'НДС (оплата)', other_fixed: 'Прочие постоянные', other: 'Прочее' };
 
 async function chatByRole(role: 'transport' | 'finance') {
   const { data } = await db.from('ak_tg_chats').select('*').eq('role', role).maybeSingle();
@@ -166,7 +166,7 @@ const SYSTEM = `Ты — помощник учёта перевозок комп
 - prices — цены по рейсу (маршрут + дата): factory_price (+factory_price_cur), carrier_price (+carrier_price_cur), oformlenie_usd. Если маршрут/дата не указаны — возьми из ближайшего по смыслу сообщения в контексте (ответ на сообщение, предыдущее сообщение о погрузке). Комиссию логиста давай ОТДЕЛЬНЫМ действием expense с category=logist_fee и теми же route/loading_date.
 - factory_income — поступление от завода на расчётный счёт: amount в сумах.
 - carrier_payment — оплата перевозчику: plate (номер машины) или counterparty (название фирмы), amount, currency, wallet.
-- expense — расход: category (loaders, broker, notary, logist_fee, accountant_salary, profit_tax, other_fixed, other), amount, currency, wallet или paid_by_partner (если сказано, что заплатил лично), counterparty; route/loading_date — если расход относится к рейсу. Слова «Исмат налоги» и налог на прибыль — category=profit_tax.
+- expense — расход: category (loaders, broker, notary, logist_fee, accountant_salary, profit_tax, vat_payment, other_fixed, other), amount, currency, wallet или paid_by_partner (если сказано, что заплатил лично), counterparty; route/loading_date — если расход относится к рейсу. Слова «Исмат налоги» и налог на прибыль — category=profit_tax.
 - cash_withdrawal — снятие наличных с Р/С по чеку: amount (получено наличными), wallet_to.
 - exchange — обмен валюты между кассами: wallet (откуда), amount (отдали), wallet_to (куда), amount_to (получили).
 - handover — передача наличных между Исматом и Сарваром: wallet, wallet_to, amount.
