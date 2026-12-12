@@ -2784,12 +2784,19 @@ RENDER.inbox = () => {
   ${open.length ? open.map(card).join('') : '<div class="card empty">Нового ничего нет</div>'}
   ${done.length ? `<h2 style="font-size:14px;margin:18px 0 8px;">Решённые</h2>${done.map(card).join('')}` : ''}`;
 };
-async function inboxAct(action, id, wallet) {
+async function inboxAct(action, id, wallet, force) {
   try {
-    const r = await botCall({ action, id, wallet });
+    const r = await botCall({ action, id, wallet, force: !!force });
     await reload();
     toast(action === 'reject' ? 'Не записываем' : action === 'wallet' ? 'Кошелёк выбран, записано' : 'Записано' + (r && r.result ? ': ' + r.result : ''));
-  } catch (e) { await reload(); toast(humanError(e), true); }
+  } catch (e) {
+    // бот нашёл такую же запись в те же дни — спросить, это ещё одна операция или та же
+    if (action === 'apply' && !force && /^Похоже, уже записано/.test(e.message || '')) {
+      if (confirm(`${e.message}.\n\nЕсли это та же операция — нажмите «Отмена» и затем «Не записывать».\nЕсли это действительно ещё одна — «ОК», запишем.`)) return inboxAct(action, id, wallet, true);
+      await reload(); return;
+    }
+    await reload(); toast(humanError(e), true);
+  }
 }
 
 // ================= РЕКВИЗИТЫ И ТЕКСТЫ =================

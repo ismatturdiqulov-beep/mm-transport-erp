@@ -297,6 +297,10 @@ function buttons(item: any) {
     if (pk.mode === 'req') rows.push([{ text: '➕ Другой маршрут (новая заявка)', callback_data: `ro:${item.id}` }]);
     rows.push([{ text: '❌ Ошибка', callback_data: `rj:${item.id}` }]);
   } else {
+    if (item.proposal?._dup && ['pending', 'error'].includes(item.status)) {
+      rows.push([{ text: '⚠️ Всё равно записать', callback_data: `af:${item.id}` }, { text: '❌ Не записывать', callback_data: `rj:${item.id}` }]);
+      return { inline_keyboard: rows };
+    }
     rows.push(item.proposal?._transport
       ? [{ text: '✅ Верно', callback_data: `ap:${item.id}` }, { text: '❌ Ошибка', callback_data: `rj:${item.id}` }]
       : [{ text: '✅ Записать', callback_data: `ap:${item.id}` }, { text: '❌ Не записывать', callback_data: `rj:${item.id}` }]);
@@ -307,7 +311,8 @@ function itemText(item: any, footer = '') {
   const a = item.proposal;
   const conf = a.confidence === 'low' ? '\n⚠️ Не уверен — проверьте.' : '';
   const ask = item.status === 'needs_wallet' ? '\n❓ Из какого кошелька?' : '';
-  return `📝 <b>Предлагаю записать</b>${item.author_partner ? ' (пишет ' + PARTNER[item.author_partner] + ')' : ''}\n${esc(item.summary)}${conf}${ask}\n<i>«${esc((a.quote || '').slice(0, 200))}»</i>${footer ? '\n\n' + footer : ''}`;
+  const dup = a._dup && !footer ? `\n⚠️ Похоже, уже записано: ${esc(a._dup)}` : '';
+  return `📝 <b>Предлагаю записать</b>${item.author_partner ? ' (пишет ' + PARTNER[item.author_partner] + ')' : ''}\n${esc(item.summary)}${conf}${ask}${dup}\n<i>«${esc((a.quote || '').slice(0, 200))}»</i>${footer ? '\n\n' + footer : ''}`;
 }
 
 // ---------- сверка номеров со справочником (для группы «Перевозки») ----------
@@ -396,6 +401,7 @@ async function proposeFromMessage(msg: any) {
     defaultDate(a, msg.sent_at);
     if (a.type === 'loading') a._lines = await enrichLoading(a);
     if (inTransport) a._transport = true;
+    else { const dup = await findDuplicate(a).catch(() => null); if (dup) a._dup = dup; }   // предупредить сразу в карточке
     const status = walletNeed(a) ? 'needs_wallet' : 'pending';
     const group = inTransport ? transport : finance;
     // кому карточку в личку: список машин — обоим партнёрам (подтверждает любой);
@@ -545,18 +551,7 @@ async function applyAction(a: any, wallet: string | null, author: string | null,
       if (error) throw error; return 'поступление записано';
     }
     case 'carrier_payment': {
-      let tripId: string | null = null, carrierId: string | null = null;
-      if (a.plate) {
-        const { data: v } = await d.from('ak_vehicles').select('id').eq('plate_norm', normPlate(a.plate)).maybeSingle();
-        if (v) {
-          const { data: t } = await d.from('ak_trips').select('id, carrier_id').eq('tractor_id', v.id).not('status', 'in', '(cancelled,failed)').order('created_at', { ascending: false }).limit(1);
-          if (t && t.length) { tripId = t[0].id; carrierId = t[0].carrier_id; }
-        }
-      }
-      if (!carrierId && a.counterparty) {
-        const { data: c } = await d.from('ak_carriers').select('id').ilike('name', `%${a.counterparty}%`).limit(1);
-        if (c && c.length) carrierId = c[0].id;
-      }
+      const { tripId, carrierId } = await resolvePayee(a, d);
       if (!carrierId) throw new Error('не нашёл перевозчика / рейс по номеру машины');
       const w = wallet || a.wallet;
       const { error } = await d.rpc('ak_post_movement', { p: { kind: 'carrier_payment', op_date: opDate, from_wallet: w, amount_in: toMinor(a.amount), carrier_id: carrierId, trip_id: tripId, note: a.note } });
@@ -645,11 +640,69 @@ async function otherRoute(id: string) {
   return { ok: true };
 }
 
-// Подтвердить запись (Исмат: кнопка в Telegram или сайт).
-async function applyItem(id: string, by: { tg?: number; user?: string; name: string }) {
+// Защита от двойной записи (решение Исмата 2026-12-12): такая же сумма уже записана (на сайте или ботом)
+// в те же дни (±3) — оплата тому же перевозчику / рейсу, поступление от завода, снятие, расход той же
+// суммы и валюты. Тогда «Записать» не пишет сразу, а просит «⚠️ Всё равно записать» (force).
+async function findDuplicate(a: any, d: SupabaseClient = db): Promise<string | null> {
+  const amount = toMinor(a.amount);
+  if (!(amount && amount > 0)) return null;
+  const opDate = a.op_date || today();
+  const shift = (n: number) => { const x = new Date(opDate + 'T12:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+  const from = shift(-3), to = shift(3);
+  if (a.type === 'expense') {
+    const { data } = await d.from('ak_expenses').select('exp_date, amount_minor, currency, counterparty').eq('cancelled', false)
+      .eq('amount_minor', amount).eq('currency', a.currency || 'UZS').gte('exp_date', from).lte('exp_date', to).limit(1);
+    const e = data?.[0];
+    return e ? `расход ${dmy(e.exp_date)} — ${money(Number(e.amount_minor), e.currency)}${e.counterparty ? ' (' + e.counterparty + ')' : ''}` : null;
+  }
+  const kind = ({ carrier_payment: 'carrier_payment', factory_income: 'factory_income', cash_withdrawal: 'cash_withdrawal' } as Record<string, string>)[a.type];
+  if (!kind) return null;
+  let q = d.from('ak_live_movements').select('op_date, amount_in_minor, cur_in, carrier_id, trip_id').eq('kind', kind).eq('amount_in_minor', amount).gte('op_date', from).lte('op_date', to);
+  if (kind === 'carrier_payment') {
+    const { tripId, carrierId } = await resolvePayee(a, d);
+    if (!carrierId) return null;
+    q = q.eq('carrier_id', carrierId);
+    const { data } = await q.limit(5);
+    const m = (data || []).find((x: any) => !tripId || !x.trip_id || x.trip_id === tripId);
+    if (!m) return null;
+    const { data: c } = await d.from('ak_carriers').select('name').eq('id', carrierId).maybeSingle();
+    return `оплата ${dmy(m.op_date)} — ${money(Number(m.amount_in_minor), m.cur_in)}${c?.name ? ', ' + c.name : ''}`;
+  }
+  const { data } = await q.limit(1);
+  const m = data?.[0];
+  return m ? `${kind === 'factory_income' ? 'поступление от завода' : 'снятие наличных'} ${dmy(m.op_date)} — ${money(Number(m.amount_in_minor), m.cur_in)}` : null;
+}
+// Перевозчик и рейс оплаты: по номеру машины (последний живой рейс тягача), иначе по названию фирмы.
+async function resolvePayee(a: any, d: SupabaseClient): Promise<{ tripId: string | null; carrierId: string | null }> {
+  let tripId: string | null = null, carrierId: string | null = null;
+  if (a.plate) {
+    const { data: v } = await d.from('ak_vehicles').select('id').eq('plate_norm', normPlate(a.plate)).maybeSingle();
+    if (v) {
+      const { data: t } = await d.from('ak_trips').select('id, carrier_id').eq('tractor_id', v.id).not('status', 'in', '(cancelled,failed)').order('created_at', { ascending: false }).limit(1);
+      if (t && t.length) { tripId = t[0].id; carrierId = t[0].carrier_id; }
+    }
+  }
+  if (!carrierId && a.counterparty) {
+    const { data: c } = await d.from('ak_carriers').select('id').ilike('name', `%${a.counterparty}%`).limit(1);
+    if (c && c.length) carrierId = c[0].id;
+  }
+  return { tripId, carrierId };
+}
+
+// Подтвердить запись (Исмат: кнопка в Telegram или сайт). force — «всё равно записать» при похожей записи.
+async function applyItem(id: string, by: { tg?: number; user?: string; name: string }, force = false) {
   const { data: item } = await db.from('ak_inbox').select('*').eq('id', id).single();
   if (!item) return { ok: false, error: 'не найдено' };
   if (!['pending', 'error'].includes(item.status)) return { ok: false, error: item.status === 'applied' ? 'уже записано' : item.status === 'needs_wallet' ? 'сначала выберите кошелёк' : 'уже решено' };
+  if (!force) {
+    const dup = await findDuplicate(item.proposal).catch(() => null);
+    if (dup) {
+      const a = { ...item.proposal, _dup: dup };
+      await db.from('ak_inbox').update({ proposal: a }).eq('id', id);
+      await updateMsg({ ...item, proposal: a }, `⚠️ Похоже, уже записано: ${dup}.\nЕсли это та же операция — «Не записывать». Если действительно ещё одна — «Всё равно записать».`, true);
+      return { ok: false, ask: true, dup, error: `Похоже, уже записано: ${dup}` };
+    }
+  }
   if (item.kind === 'loading' && await resolveLoadingRoute(item) === 'ask')
     return { ok: false, ask: true, error: by.user ? 'Маршрута нет — выберите заявку кнопкой в Telegram' : 'Выберите заявку или маршрут' };
   const d = dbAs(`Бот: ${item.summary.split('\n')[0]} · подтвердил ${by.name}`);
@@ -1545,12 +1598,12 @@ async function handleCallback(q: any) {
   const name = partner ? PARTNER[partner] : (q.from?.first_name || 'кто-то');
   const answer = (text: string, alert = false) => tg('answerCallbackQuery', { callback_query_id: q.id, text, show_alert: alert });
   if (!partner) return answer('Вы не отмечены как партнёр — попросите Исмата отметить вас на сайте.', true);
-  if (op === 'ap' || op === 'rj') {
+  if (op === 'ap' || op === 'rj' || op === 'af') {
     // погрузку (номера машин) подтверждают оба партнёра — как статус машин; остальное — Исмат
     const { data: it } = await db.from('ak_inbox').select('kind').eq('id', id).maybeSingle();
     if (partner !== 'ismat' && it?.kind !== 'loading') return answer('Записи подтверждает Исмат.', true);
-    const r: any = op === 'ap' ? await applyItem(id, { tg: q.from.id, name }) : await rejectItem(id, { tg: q.from.id, name });
-    return answer(r.ok ? (op === 'ap' ? 'Записано' : 'Не записываем') : (r.error || 'ошибка'), !r.ok && !r.ask);
+    const r: any = op === 'rj' ? await rejectItem(id, { tg: q.from.id, name }) : await applyItem(id, { tg: q.from.id, name }, op === 'af');
+    return answer(r.ok ? (op === 'rj' ? 'Не записываем' : 'Записано') : (r.error || 'ошибка'), !r.ok && !r.ask);
   }
   if (op === 'pk' || op === 'ro') {
     // выбор заявки / маршрута для списка машин — любой из партнёров
@@ -1585,7 +1638,7 @@ async function handleSite(req: Request) {
   const body = await req.json().catch(() => ({}));
   const by = { user: u.user.id, name: m.display_name };
   switch (body.action) {
-    case 'apply': return json(await applyItem(body.id, by));
+    case 'apply': return json(await applyItem(body.id, by, !!body.force));
     case 'reject': return json(await rejectItem(body.id, by));
     case 'wallet': return json(await chooseWallet(body.id, body.wallet, by));
     case 'setup': {
