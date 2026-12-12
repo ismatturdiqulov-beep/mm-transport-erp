@@ -1577,7 +1577,7 @@ function openOp(op, preset = {}) {
   F.push(field({ k: 'note', label: 'Примечание', type: 'textarea', full: true }));
   openModal(`<h3>${esc(o.title)}</h3><div class="hint" style="margin:-8px 0 12px;">${esc(o.hint)}</div>
     <div class="grid2">${F.join('')}</div><div class="note" id="op-preview" style="margin-top:12px;"></div>
-    <div id="purpose-box" class="card" style="display:none;margin:10px 0 0;padding:10px 12px;"><div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;"><b style="font-size:12.5px;">Назначение платежа для бухгалтера</b><span class="grow" style="flex:1;"></span><button class="btn small" type="button" onclick="copyPurpose()">Скопировать</button></div><div id="purpose-text" style="font-size:13px;line-height:1.45;user-select:all;"></div><div id="purpose-warn" class="hint" style="color:var(--red);display:none;margin-top:6px;">У перевозчика не указан номер или дата договора — заполните в карточке перевозчика (Справочники → Перевозчики), иначе в назначении будут прочерки.</div></div>
+    <div id="purpose-box" class="card" style="display:none;margin:10px 0 0;padding:10px 12px;"><div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;"><b style="font-size:12.5px;">Сообщение для бухгалтера</b><span class="grow" style="flex:1;"></span><button class="btn small" type="button" onclick="copyPurpose()">Скопировать</button></div><div id="purpose-text" style="font-size:13px;line-height:1.45;user-select:all;white-space:pre-wrap;"></div><div id="purpose-warn" class="hint" style="color:var(--red);display:none;margin-top:6px;"></div></div>
     ${modalActions(`submitOp('${op}')`)}`);
   // перевозчик ↔ рейсы
   const cSel = document.getElementById('f_carrier_id'), tSel = document.getElementById('f_trip_id');
@@ -1662,15 +1662,26 @@ function paymentPurpose(t, amount, walletId) {
   const contract = `согласно договора № ${c.contract_no || '____'} от ${c.contract_date ? fmtDate(c.contract_date) : '__.__.____'} года`;
   return `${partial ? 'Частичная оплата' : 'Оплата'} за перевозку грузов автомобильным транспортом в ${scope} сообщении по маршруту: Ангрен - ${route} (АТС:${plate}, перевозка от ${date}) ${contract}.`;
 }
-// Нет номера/даты договора у перевозчика рейса — предупредить под назначением.
-const purposeNoContract = (t) => { const c = carrierById(t && t.carrier_id) || {}; return !c.contract_no || !c.contract_date; };
+// Чего не хватает в карточке перевозчика рейса для сообщения бухгалтеру.
+const purposeMissing = (t) => { const c = carrierById(t && t.carrier_id) || {}; return [!c.inn && 'ИНН', (!c.contract_no || !c.contract_date) && 'номер или дата договора'].filter(Boolean); };
+// Сообщение бухгалтеру: фирма (ИНН), сумма, назначение платежа — копируется целиком.
+function accountantMessage(t, amount, walletId) {
+  const c = carrierById(t.carrier_id) || {}, w = walletById(walletId) || {};
+  return `Фирма: ${c.name || '—'} (ИНН ${c.inn || 'не указан'})
+Сумма: ${fmtMoney(amount, w.currency || 'UZS')}
+
+Назначение платежа:
+${paymentPurpose(t, amount, walletId)}`;
+}
 function updatePurpose(op, p) {
   const box = document.getElementById('purpose-box'); if (!box) return;
   const w = walletById(p.from_wallet), t = tripById(p.trip_id);
   const show = op === 'carrier_payment' && w && w.kind === 'bank' && t && p.amount_in > 0;
   box.style.display = show ? '' : 'none';
-  document.getElementById('purpose-text').textContent = show ? paymentPurpose(t, p.amount_in, w.id) : '';
-  const warn = document.getElementById('purpose-warn'); if (warn) warn.style.display = show && purposeNoContract(t) ? '' : 'none';
+  document.getElementById('purpose-text').textContent = show ? accountantMessage(t, p.amount_in, w.id) : '';
+  box.dataset.purpose = show ? paymentPurpose(t, p.amount_in, w.id) : '';
+  const miss = show ? purposeMissing(t) : [], warn = document.getElementById('purpose-warn');
+  if (warn) { warn.style.display = miss.length ? '' : 'none'; warn.textContent = miss.length ? `В карточке перевозчика не указан ${miss.join(' и ')} — заполните: Справочники → Перевозчики.` : ''; }
 }
 async function copyPurpose() {
   const txt = document.getElementById('purpose-text').textContent;
@@ -1723,7 +1734,7 @@ function submitOp(op) {
     if (error) throw error;
     return data;
   }, null, 'Бронь записана — когда получите наличные, нажмите «Получено»');
-  const purpose = document.getElementById('purpose-box')?.style.display !== 'none' ? document.getElementById('purpose-text').textContent : '';
+  const pb = document.getElementById('purpose-box'), purpose = pb && pb.style.display !== 'none' ? pb.dataset.purpose || '' : '';
   if (purpose) p.note = ['Назначение: ' + purpose, p.note].filter(Boolean).join(' · ');
   saving(async () => {
     const { data, error } = await sb.rpc('ak_post_movement', { p });
