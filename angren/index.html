@@ -193,7 +193,7 @@ const S = {
   reqCalcBy: new Map(), tripCalcBy: new Map(), carrierCalcBy: new Map(), movements: [], losses: [], expenses: [], expenseLinks: [], balances: [],
   reversedIds: new Set(),
   page: 'overview', showArchived: false, search: { carriers: '', vehicles: '', requests: '' }, auditTable: '',
-  reqFilter: 'active', tripFilter: 'active', mvWallet: '',
+  reqFilter: 'active', tripFilter: 'all', tripKind: '', mvWallet: '',
 };
 const canEdit = () => S.me && S.me.role === 'owner';
 
@@ -1179,9 +1179,9 @@ async function cancelRequest(id) {
 
 // ================= РЕЙСЫ =================
 RENDER.trips = () => {
-  const f = S.tripFilter;
-  const showReq = (r) => r.status !== 'cancelled' && (f !== 'active' || tripsOf(r.id).some((t) => !['green', 'grey'].includes(tripColor(t))) || r.loading_date >= addWorkdays(todayIso(), -10));
-  const reqs = S.requests.filter((r) => f === 'all' || showReq(r)).sort((x, y) => x.loading_date < y.loading_date ? 1 : x.loading_date > y.loading_date ? -1 : (x.created_at < y.created_at ? 1 : -1));
+  const f = S.tripFilter, kind = S.tripKind;
+  const showReq = (r) => r.status !== 'cancelled' && (!kind || r.kind === kind) && (f !== 'active' || tripsOf(r.id).some((t) => !['green', 'grey'].includes(tripColor(t))) || r.loading_date >= addWorkdays(todayIso(), -10));
+  const reqs = S.requests.filter(showReq).sort((x, y) => x.loading_date < y.loading_date ? 1 : x.loading_date > y.loading_date ? -1 : (x.created_at < y.created_at ? 1 : -1));
   const lotRow = (t, i) => {
     const c = carrierById(t.carrier_id);
     const col = tripColor(t);
@@ -1200,7 +1200,7 @@ RENDER.trips = () => {
     const cnt = { red: 0, yellow: 0, green: 0, grey: 0 }; lots.forEach((t) => cnt[tripColor(t)]++);
     return `<div class="card" style="padding:0;overflow:hidden;">
       <div class="toolbar" style="margin:0;padding:10px 14px;background:var(--surface2);border-bottom:1px solid var(--border);cursor:pointer;" onclick="editRequest('${r.id}')">
-        <b>${esc((routeById(r.route_id) || {}).name)}</b> · ${fmtDate(r.loading_date)} · заявка ${esc(reqLabel(r))} ${reqReadyTag(r)}
+        <b>${esc((routeById(r.route_id) || {}).name)}</b> ${r.kind === 'local' ? '<span class="tag green">местная</span>' : '<span class="tag blue">международная</span>'} · ${fmtDate(r.loading_date)} · заявка ${esc(reqLabel(r))} ${reqReadyTag(r)}
         <span class="grow"></span><span style="font-size:12px;">${cnt.red ? '🔴 ' + cnt.red + ' ' : ''}${cnt.yellow ? '🟡 ' + cnt.yellow + ' ' : ''}${cnt.green ? '🟢 ' + cnt.green : ''}</span>
       </div>
       <table><thead><tr><th>#</th><th>Тягач / прицеп</th><th>Перевозчик</th><th class="num">Цена</th><th>Условия</th><th class="num">Оплачено</th><th></th><th>Состояние</th><th>№ заявки</th></tr></thead>
@@ -1208,12 +1208,14 @@ RENDER.trips = () => {
       ${canEdit() && r.status !== 'cancelled' ? `<div style="padding:8px 14px;"><button class="btn small" onclick="addLot('${r.id}')">+ ещё лот</button></div>` : ''}
     </div>`;
   }).join('');
-  const filt = { active: 'текущие (есть незакрытые или свежие)', all: 'все заявки' };
+  const filt = { all: 'все заявки', active: 'только текущие (незакрытые или свежие)' };
+  const kinds = { '': 'все виды', international: 'международные', local: 'местные' };
   return `<h1>Рейсы — лоты${roBadge()}</h1>
   <div class="lead">На каждую машину заявки завода сразу открывается лот. Выберите машину (или добавьте новую «+»), перевозчик, прицеп и условия подставятся сами. 🔴 — не хватает машины, цены или условий; 🟡 — всё заполнено, ждёт оплаты; 🟢 — оплачено.</div>
-  <div class="toolbar"><select style="max-width:300px;" onchange="S.tripFilter=this.value;render()">${Object.entries(filt).map(([k, v]) => `<option value="${k}"${f === k ? ' selected' : ''}>${v}</option>`).join('')}</select>
+  <div class="toolbar"><select style="max-width:200px;" onchange="S.tripKind=this.value;render()">${Object.entries(kinds).map(([k, v]) => `<option value="${k}"${kind === k ? ' selected' : ''}>${v}</option>`).join('')}</select>
+    <select style="max-width:300px;" onchange="S.tripFilter=this.value;render()">${Object.entries(filt).map(([k, v]) => `<option value="${k}"${f === k ? ' selected' : ''}>${v}</option>`).join('')}</select>
     ${canEdit() ? '<span class="grow"></span><button class="btn primary" onclick="editRequest()">+ Заявка завода</button>' : ''}</div>
-  ${blocks || '<div class="card empty">Заявок нет — начните с «+ Заявка завода».</div>'}`;
+  ${blocks || (f !== 'all' || kind ? '<div class="card empty">По этому фильтру заявок нет.</div>' : '<div class="card empty">Заявок нет — начните с «+ Заявка завода».</div>')}`;
 };
 // Лишняя машина сверх заявки: увеличиваем «заказано» — лот откроется сам.
 async function addLot(reqId) {
