@@ -1664,10 +1664,12 @@ function paymentPurpose(t, amount, walletId) {
 }
 // Чего не хватает в карточке перевозчика рейса для сообщения бухгалтеру.
 const purposeMissing = (t) => { const c = carrierById(t && t.carrier_id) || {}; return [!c.inn && 'ИНН', (!c.contract_no || !c.contract_date) && 'номер или дата договора'].filter(Boolean); };
-// Сообщение бухгалтеру: фирма (ИНН), сумма, назначение платежа — копируется целиком.
+// Сообщение бухгалтеру: заявка, фирма (ИНН), сумма, назначение платежа — копируется целиком.
 function accountantMessage(t, amount, walletId) {
   const c = carrierById(t.carrier_id) || {}, w = walletById(walletId) || {};
-  return `Фирма: ${c.name || '—'} (ИНН ${c.inn || 'не указан'})
+  const r = reqById(t.request_id) || {};
+  return `Заявка: ${r.number ? '№ ' + r.number : 'черновик (без номера)'}
+Фирма: ${c.name || '—'} (ИНН ${c.inn || 'не указан'})
 Сумма: ${fmtMoney(amount, w.currency || 'UZS')}
 
 Назначение платежа:
