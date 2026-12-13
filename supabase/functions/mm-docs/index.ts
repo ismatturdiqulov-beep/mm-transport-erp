@@ -39,6 +39,17 @@ Deno.serve(async (req) => {
       if (!p.startsWith(DOCS_ROOT)) return Response.json({ ok: false, error: 'только внутри папки документов' }, { status: 400 });
       return Response.json({ ok: true, ...(await list(p)) });
     }
+    if (mode === 'move' || mode === 'copy') {
+      // разложить файл: from → to (обе внутри папки документов), недостающие папки создаются; без перезаписи
+      const from = url.searchParams.get('from') || '', to = url.searchParams.get('to') || '';
+      if (!from.startsWith(DOCS_ROOT + '/') || !to.startsWith(DOCS_ROOT + '/')) return Response.json({ ok: false, error: 'только внутри папки документов' }, { status: 400 });
+      const parts = to.slice(DOCS_ROOT.length + 1).split('/').slice(0, -1);
+      let acc = DOCS_ROOT;
+      for (const p of parts) { acc += '/' + p; await mkdir(acc); }
+      const r = await ya(`/${mode}?from=${encodeURIComponent(from)}&path=${encodeURIComponent(to)}&overwrite=false`, { method: 'POST' });
+      if (r.status !== 201 && r.status !== 202) throw new Error(`${mode} ${from} → ${to}: ${r.status} ${await r.text()}`);
+      return Response.json({ ok: true, to });
+    }
     if (mode === 'get') {
       // скачать файл (для разбора документов) — только внутри папки документов
       const p = url.searchParams.get('path') || '';
