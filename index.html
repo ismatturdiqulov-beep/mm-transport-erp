@@ -314,6 +314,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
     <div class="nav-item" onclick="showPage('tir')"><span class="ico">📋</span><span>ТИР Карнет</span></div>
     <div class="nav-item" onclick="showPage('dozvol')"><span class="ico">📄</span><span>Дозволы</span></div>
     <div class="nav-item" onclick="showPage('documents')"><span class="ico">🗂</span><span>Документы к рейсу</span></div>
+    <div class="nav-item" onclick="showPage('missing-docs')"><span class="ico">📎</span><span>Недостающие документы</span></div>
     <div class="nav-lbl">Люди и машины</div>
     <div class="nav-item" onclick="showPage('fleet')"><span class="ico">🚛</span><span>Подвижной состав</span></div>
     <div class="nav-item" onclick="showPage('trips')"><span class="ico">🗺️</span><span>Рейсы</span></div>
@@ -412,6 +413,20 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
     </div>
     <div id="deadlines-overdue"></div>
     <div id="deadlines-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;"></div>
+  </div>
+
+  <!-- ===== НЕДОСТАЮЩИЕ ДОКУМЕНТЫ ===== -->
+  <div class="page" id="page-missing-docs">
+    <div class="page-hdr">
+      <div><h2>Недостающие документы</h2><div class="ph-sub" id="mdoc-sub">Чего нет в карточках действующего транспорта и водителей. Нажмите строку — откроется карточка.</div></div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+      <select id="mdoc-kind" onchange="mdocRender()" style="width:auto;"><option value="">Все</option><option value="t">Транспорт</option><option value="p">Водители</option></select>
+      <input id="mdoc-search" placeholder="Поиск: номер, ФИО, ответственный" oninput="mdocRender()" style="width:240px;">
+      <label style="font-size:12.5px;display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="mdoc-sec" onchange="mdocRender()" style="width:auto;"> второстепенные</label>
+    </div>
+    <div id="mdoc-chips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;"></div>
+    <div id="mdoc-list"></div>
   </div>
 
   <!-- ===== SETTINGS ===== -->
@@ -6401,7 +6416,7 @@ function deleteDozCountry(id){ if(!confirm('Удалить страну?')) retu
 
 // ============ RENDER FUNCTIONS ============
 function renderPage(id){
-  const map={dashboard:renderDashboard,deadlines:renderDeadlines,settings:renderSettings,tir:renderTir,dozvol:renderDozvPage,documents:renderDocumentsPage,tenants:renderTenants,kassa:renderKassa,fleet:renderFleet,trips:renderTrips,people:renderPeople,transport:renderTransport,maintenance:renderMaintenance,finance:renderFinance,reports:renderReports,'driver-messages':renderDriverMessages,'owner-tasks':renderOwnerTasks,audit:renderAudit,shares:renderShares};
+  const map={dashboard:renderDashboard,deadlines:renderDeadlines,settings:renderSettings,tir:renderTir,dozvol:renderDozvPage,documents:renderDocumentsPage,tenants:renderTenants,kassa:renderKassa,fleet:renderFleet,trips:renderTrips,people:renderPeople,transport:renderTransport,maintenance:renderMaintenance,finance:renderFinance,reports:renderReports,'driver-messages':renderDriverMessages,'owner-tasks':renderOwnerTasks,audit:renderAudit,shares:renderShares,'missing-docs':mdocRender};
   if(map[id]) map[id]();
 }
 
@@ -12705,6 +12720,86 @@ function toggleDeadlineExpand(key){
   if(_deadlinesExpanded.has(key)) _deadlinesExpanded.delete(key); else _deadlinesExpanded.add(key);
   renderDeadlines();
 }
+// ============ НЕДОСТАЮЩИЕ ДОКУМЕНТЫ ============
+// Каталог (согласован с Исматом 2026-12-13): обязательные / второстепенные по типу транспорта и для водителя.
+// Наличие — по полям карточки (transport.docs, person_docs); «просрочен» — срок действия раньше сегодня.
+const MDOC_NAMES={tp:'Техпаспорт',lic:'Лиценз. карточка',svid:'Свид. TIR',tech:'Техосмотр',osago:'ОСАГО',tacho:'Тахограф',dopog:'ДОПОГ',contract:'Договор',
+  pass:'Паспорт',dlic:'Права',inter:'Загранпаспорт',mnp:'МНП',adr:'ДОПОГ (вод.)',ptacho:'Карта тахографа'};
+const MDOC_CATALOG={
+  'Тягач':{req:['tp','lic','osago','tech'],sec:['tacho','dopog']},
+  'Полуприцеп':{req:['tp','svid','tech'],sec:['dopog','osago']},
+  'Прицеп':{req:['tp','svid','tech'],sec:['dopog','osago']},
+  'Фургон':{req:['tp','lic','svid','osago','tech'],sec:['tacho','dopog']},
+  'Легковой':{req:['tp','osago','tech'],sec:[]},
+  person:{req:['pass','dlic','inter'],sec:['mnp','adr','ptacho']},
+};
+let mdocDocFilter='';
+function mdocTransportState(t,key){
+  const d=t.docs||{};
+  if(key==='tp') return {has:!!((d.tp&&d.tp.num)||t.techpass)};
+  if(key==='contract') return {has:!!t.contractNum,to:t.contract_end};
+  if(key==='osago'){ const a=Array.isArray(d.osago)?d.osago.filter(o=>o&&(o.num||o.to)):[]; return {has:a.length>0,to:a.map(o=>o.to||'').sort().pop()}; }
+  const x=d[key]||{};
+  return {has:!!(x.num||x.to),to:x.to};
+}
+function mdocPersonState(p,key){
+  const map={pass:'pass',dlic:'lic',inter:'inter',mnp:'mnp',adr:'adr',ptacho:'tacho'};
+  const x=(p.docs||{})[map[key]]||{};
+  return {has:!!(x.num||x.to),to:x.to};
+}
+function mdocUnits(){
+  const units=[];
+  TRANSPORT.filter(t=>t.active!==false&&!['terminated','sold'].includes(t.contractStatus)).forEach(t=>{
+    const cat=MDOC_CATALOG[t.type]; if(!cat) return;
+    const req=[...cat.req]; if(t.owner==='Аренда') req.push('contract');
+    units.push({kind:'t',id:t.id,name:t.plate,sub:t.type,resp:t.resp||'',req,sec:cat.sec,state:k=>mdocTransportState(t,k)});
+  });
+  PEOPLE.filter(p=>p.active!==false&&isDriverPerson(p)).forEach(p=>{
+    const kg=p.kontragentId?KONTRAGENTY.find(k=>k.id===p.kontragentId):null;
+    units.push({kind:'p',id:p.id,name:p.name,sub:'Водитель',resp:kg?(kg.short||kg.name):'',req:MDOC_CATALOG.person.req,sec:MDOC_CATALOG.person.sec,state:k=>mdocPersonState(p,k)});
+  });
+  units.forEach(u=>{
+    const look=keys=>keys.map(k=>({k,...u.state(k)}));
+    const r=look(u.req), s=look(u.sec);
+    u.missReq=r.filter(x=>!x.has).map(x=>x.k);
+    u.expReq=r.filter(x=>x.has&&x.to&&x.to<todayStr).map(x=>x.k);
+    u.missSec=s.filter(x=>!x.has).map(x=>x.k);
+    u.expSec=s.filter(x=>x.has&&x.to&&x.to<todayStr).map(x=>x.k);
+  });
+  return units;
+}
+function mdocSetDoc(k){ mdocDocFilter=mdocDocFilter===k?'':k; mdocRender(); }
+function mdocRender(){
+  const list=document.getElementById('mdoc-list'); if(!list) return;
+  const kind=document.getElementById('mdoc-kind').value;
+  const q=(document.getElementById('mdoc-search').value||'').toLowerCase().replace(/\s+/g,'');
+  const withSec=document.getElementById('mdoc-sec').checked;
+  let units=mdocUnits().filter(u=>!kind||u.kind===kind);
+  if(q) units=units.filter(u=>(u.name+u.resp).toLowerCase().replace(/\s+/g,'').includes(q));
+  const keysOf=u=>[...u.missReq,...u.expReq,...(withSec?[...u.missSec,...u.expSec]:[])];
+  // счётчики по типу документа (нет + просрочен) — кнопки-фильтры
+  const cnt={};
+  units.forEach(u=>keysOf(u).forEach(k=>{cnt[k]=(cnt[k]||0)+1;}));
+  document.getElementById('mdoc-chips').innerHTML=Object.keys(MDOC_NAMES).filter(k=>cnt[k]).map(k=>
+    `<span class="tag ${mdocDocFilter===k?'blue':'gray'}" style="cursor:pointer;font-size:11.5px;" onclick="mdocSetDoc('${k}')">${MDOC_NAMES[k]} · ${cnt[k]}</span>`).join('')
+    +(mdocDocFilter?` <a href="#" onclick="mdocSetDoc('');return false;" style="font-size:11.5px;">сбросить</a>`:'');
+  let rows=units.filter(u=>keysOf(u).length);
+  if(mdocDocFilter) rows=rows.filter(u=>keysOf(u).includes(mdocDocFilter));
+  rows.sort((a,b)=>(b.missReq.length+b.expReq.length)-(a.missReq.length+a.expReq.length)||a.name.localeCompare(b.name));
+  const all=mdocUnits(), bad=all.filter(u=>u.missReq.length||u.expReq.length);
+  document.getElementById('mdoc-sub').textContent=`Обязательных документов не хватает у ${bad.length} из ${all.length} (транспорт и водители). Нажмите строку — откроется карточка.`;
+  const chip=(k,c,t)=>`<span class="tag ${c}" style="font-size:10.5px;margin:1px 2px 1px 0;" title="${t}">${MDOC_NAMES[k]}</span>`;
+  list.innerHTML=rows.length?`<div class="list-wrap"><table class="list-table" style="font-size:12.5px;">
+    <thead><tr><th>Кто / что</th><th>Ответственный</th><th>Нет / просрочено</th></tr></thead>
+    <tbody>${rows.map(u=>`<tr style="cursor:pointer;" onclick="${u.kind==='t'?'openTransportDetail':'openPersonDetail'}('${u.id}')">
+      <td style="white-space:nowrap;"><b class="${u.kind==='t'?'mono':''}">${escapeHtml(u.name)}</b> <span style="color:var(--text3);font-size:11px;">${u.sub}</span></td>
+      <td style="color:var(--text2);">${escapeHtml(u.resp||'—')}</td>
+      <td>${u.missReq.map(k=>chip(k,'red','нет')).join('')}${u.expReq.map(k=>chip(k,'amber','просрочен')).join('')}${withSec?u.missSec.map(k=>chip(k,'gray','нет (второстепенный)')).join('')+u.expSec.map(k=>chip(k,'amber','просрочен (второстепенный)')).join(''):''}</td>
+    </tr>`).join('')}</tbody></table></div>
+    <div style="font-size:11px;color:var(--text3);margin-top:6px;"><span class="tag red" style="font-size:10px;">нет</span> <span class="tag amber" style="font-size:10px;">просрочен</span> <span class="tag gray" style="font-size:10px;">второстепенный</span></div>`
+    :'<div class="section" style="padding:24px;text-align:center;color:var(--text3);">Всё на месте 👍</div>';
+}
+
 function renderDeadlines(){
   const byType=getDeadlinesByType();
   const overdueEl=document.getElementById('deadlines-overdue');
