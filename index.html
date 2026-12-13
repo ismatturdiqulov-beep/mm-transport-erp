@@ -13035,7 +13035,16 @@ function mdocRender(){
     return `<span class="tag ${c}" style="font-size:10.5px;margin:1px 2px 1px 0;cursor:pointer;" title="${tt} — нажмите, чтобы загрузить" onclick="event.stopPropagation();mdocOpenUpload('${cu.kind}','${cu.id}','${k}')">${MDOC_NAMES[k]}${extra} 📤</span>`;
   };
   let cu=null;
-  list.innerHTML=rows.length?`<div class="list-wrap"><table class="list-table" style="font-size:12.5px;">
+  // присланное через бота — всегда сверху, независимо от фильтров и галочки «второстепенные»
+  const recv=MDOC_REQ.filter(q=>q.status==='received');
+  const inboxHtml=recv.length?`<div class="section" style="padding:10px 14px;margin-bottom:10px;border-left:3px solid var(--accent2);">
+    <div style="font-weight:600;margin-bottom:6px;">📥 Прислано через бота — проверьте и запишите в карточку (${recv.length})</div>
+    ${recv.map(q=>{ const t=q.transport_id?TRANSPORT.find(x=>x.id===q.transport_id):null, p=q.person_id?PEOPLE.find(x=>x.id===q.person_id):null, f=q.found||{};
+      return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;padding:4px 0;border-top:1px solid var(--border);">
+        <span><b>${escapeHtml(t?t.plate:p?p.name:'?')}</b> — ${MDOC_FILE_LABEL[q.doc_key]||q.doc_key}${f.num?' '+escapeHtml(f.num):''}${f.to?' · до '+fmt(f.to):''} <span style="color:var(--text3);">(${(q.files||[]).length} файл.)</span></span>
+        <button class="btn xs primary" onclick="mdocOpenFromRequest('${q.id}')">Проверить</button></div>`; }).join('')}
+  </div>`:'';
+  list.innerHTML=inboxHtml+(rows.length?`<div class="list-wrap"><table class="list-table" style="font-size:12.5px;">
     <thead><tr><th>Кто / что</th><th>Ответственный</th><th>Нет / просрочено</th></tr></thead>
     <tbody>${rows.map(u=>(cu=u,`<tr style="cursor:pointer;" onclick="${u.kind==='t'?'openTransportDetail':'openPersonDetail'}('${u.id}')">
       <td style="white-space:nowrap;"><b class="${u.kind==='t'?'mono':''}">${escapeHtml(u.name)}</b> <span style="color:var(--text3);font-size:11px;">${u.sub}</span></td>
@@ -13043,7 +13052,7 @@ function mdocRender(){
       <td>${u.missReq.map(k=>chip(k,'red','нет')).join('')}${u.expReq.map(k=>chip(k,'amber','просрочен')).join('')}${withSec?u.missSec.map(k=>chip(k,'gray','нет (второстепенный)')).join('')+u.expSec.map(k=>chip(k,'amber','просрочен (второстепенный)')).join(''):''}</td>
     </tr>`)).join('')}</tbody></table></div>
     <div style="font-size:11px;color:var(--text3);margin-top:6px;"><span class="tag red" style="font-size:10px;">нет</span> <span class="tag amber" style="font-size:10px;">просрочен</span> <span class="tag gray" style="font-size:10px;">второстепенный</span></div>`
-    :'<div class="section" style="padding:24px;text-align:center;color:var(--text3);">Всё на месте 👍</div>';
+    :'<div class="section" style="padding:24px;text-align:center;color:var(--text3);">Всё на месте 👍</div>');
 }
 
 function renderDeadlines(){
