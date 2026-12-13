@@ -12886,7 +12886,7 @@ function mdocOpenFromRequest(reqId){
 async function mdocRejectRequest(){
   const up=mdocUp; if(!up||!up.reqId) return;
   if(!confirm('Удалить присланные файлы и снова ждать документ от контрагента?')) return;
-  for(const f of up.files){ try{ await mdocCall({mode:'trash',path:f.path}); }catch(e){} }
+  for(const f of up.files){ if(MDOC_REQ.some(q=>q.id!==up.reqId&&q.status==='received'&&(q.files||[]).some(x=>x.path===f.path))) continue; try{ await mdocCall({mode:'trash',path:f.path}); }catch(e){} }
   const { error } = await sbClient.from('mm_doc_requests').update({status:'requested',files:[],found:null,received_at:null}).eq('id',up.reqId);
   if(error){ alert('Ошибка: '+error.message); return; }
   mdocUp=null; closeModal('modal-mdoc-upload'); await mdocLoadReqs(); mdocRender(); toast('Запрос снова открыт');
@@ -12964,7 +12964,9 @@ async function mdocUploadSave(writeCard){
     const base=(label+(num?' '+num:'')+when).replace(/[\/\\:*?"<>|]/g,'-');
     for(const f of up.files){
       const back=f.docs.some(d=>d.side==='back')&&!f.docs.some(d=>d.side==='front');
-      const r=await (await mdocCall({mode:'place',from:f.path,to:`app:/Документы/${u.folder}/${base}${back?' — оборот':''}${f.ext}`})).json();
+      // файл общий с другим присланным документом (два техпаспорта на одном фото) — копия, иначе перенос
+      const shared=MDOC_REQ.some(q=>q.id!==up.reqId&&q.status==='received'&&(q.files||[]).some(x=>x.path===f.path));
+      const r=await (await mdocCall({mode:'place',from:f.path,to:`app:/Документы/${u.folder}/${base}${back?' — оборот':''}${f.ext}`,...(shared?{copy:'1'}:{})})).json();
       if(!r.ok) throw new Error('файл не сохранён: '+(r.error||''));
     }
     if(up.reqId){ const { error } = await sbClient.from('mm_doc_requests').update({status:'done',done_at:new Date().toISOString()}).eq('id',up.reqId); if(error) console.error(error); }

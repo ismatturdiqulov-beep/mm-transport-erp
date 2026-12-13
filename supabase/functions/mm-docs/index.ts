@@ -198,7 +198,8 @@ Deno.serve(async (req) => {
         const dot = to.lastIndexOf('.'), base = dot > to.lastIndexOf('/') ? to.slice(0, dot) : to, ext = dot > to.lastIndexOf('/') ? to.slice(dot) : '';
         for (let n = 1; n <= 20; n++) {
           const cand = n === 1 ? to : `${base} (${n})${ext}`;
-          const r = await ya(`/move?from=${encodeURIComponent(from)}&path=${encodeURIComponent(cand)}&overwrite=false`, { method: 'POST' });
+          // copy=1 — файл общий для нескольких документов (техпаспорт тягача+прицепа): копия, оригинал остаётся во «Входящих»
+          const r = await ya(`/${url.searchParams.get('copy') === '1' ? 'copy' : 'move'}?from=${encodeURIComponent(from)}&path=${encodeURIComponent(cand)}&overwrite=false`, { method: 'POST' });
           if (r.status === 201 || r.status === 202) return J({ ok: true, to: cand });
           if (r.status !== 409) throw new Error(`move: ${r.status} ${await r.text()}`);
         }
