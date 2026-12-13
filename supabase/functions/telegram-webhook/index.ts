@@ -252,7 +252,68 @@ async function notifyOwnerChats(text: string) {
   for (const o of data || []) await sendMessage(Number(o.chat_id), text);
 }
 // true — фото принято как документ по запросу (дальше в «Диалоги» не идёт)
-async function docRequestIntake(message: any, kgId: string, kgName: string, chatId: number): Promise<boolean> {
+// Документ без запроса: определить, чей он — машина по госномеру, человек по ПИНФЛ/номеру документа.
+// Создаём запись «прислан» (found.unrequested=true) — Исмат проверяет на сайте так же, как запрошенное.
+const DREQ_KEY_OF: Record<string, string> = {};
+for (const [k, ts] of Object.entries(DREQ_TYPES)) for (const t of ts) if (t !== 'other' && !DREQ_KEY_OF[t]) DREQ_KEY_OF[t] = k;
+const DREQ_PERSON_DB: Record<string, string> = { pass: 'passport', dlic: 'driver_license', inter: 'international_passport', mnp: 'mnp', adr: 'adr_cert', ptacho: 'tachograph_card' };
+async function docIdentifyUnrequested(ing: any, kgId: string, companyId: string) {
+  const out: { label: string; key: string; who: string; id: string }[] = [];
+  const docs: any[] = ing.documents || [];
+  let transport: any[] | null = null, people: any[] | null = null, pdocs: any[] | null = null;
+  for (const d of docs) {
+    const key = DREQ_KEY_OF[d.doc_type]; if (!key) continue;
+    const isPerson = !!DREQ_PERSON_DB[key];
+    let target: { transport_id?: string; person_id?: string; who: string } | null = null;
+    if (!isPerson) {
+      if (!transport) transport = (await supabase.from('transport').select('id, plate, resp_kontragent_id, active').eq('company_id', companyId)).data || [];
+      const hits = transport.filter((t: any) => t.active !== false && (d.plates || []).some((p: string) => dreqPlateMatch(p, t.plate)));
+      const mine = hits.filter((t: any) => t.resp_kontragent_id === kgId);
+      const one = mine.length === 1 ? mine[0] : hits.length === 1 ? hits[0] : null;
+      if (one) target = { transport_id: one.id, who: one.plate };
+    } else {
+      if (!people) people = (await supabase.from('people').select('id, name, pinfl, active').eq('company_id', companyId)).data || [];
+      let hit = d.pinfl ? people.filter((p: any) => p.pinfl && dreqDigits(p.pinfl) === dreqDigits(d.pinfl)) : [];
+      if (!hit.length && d.number) {
+        if (!pdocs) pdocs = (await supabase.from('person_docs').select('person_id, doc_number').in('person_id', people.map((p: any) => p.id))).data || [];
+        const ids = [...new Set(pdocs.filter((x: any) => x.doc_number && dreqNorm(x.doc_number) === dreqNorm(d.number)).map((x: any) => x.person_id))];
+        hit = people.filter((p: any) => ids.includes(p.id));
+      }
+      if (hit.length === 1) target = { person_id: hit[0].id, who: hit[0].name };
+    }
+    if (!target) continue;
+    const found = { doc_type: d.doc_type, num: d.number || '', from: d.issued || '', to: d.expires || '', plates: d.plates || [], person: d.person || '', confidence: d.confidence || '', unrequested: true };
+    const col = target.transport_id ? 'transport_id' : 'person_id', tid = (target.transport_id || target.person_id)!;
+    // уже есть открытая запись на этот документ (например, лицевая сторона минуту назад) — дополняем её
+    const { data: ex } = await supabase.from('mm_doc_requests').select('id, files, found').eq(col, tid).eq('doc_key', key).in('status', ['requested', 'received']).maybeSingle();
+    if (ex) {
+      const old = (ex as any).found || {};
+      await supabase.from('mm_doc_requests').update({ status: 'received', received_at: new Date().toISOString(), files: [...((ex as any).files || []), { path: ing.path, side: d.side || '' }],
+        found: { ...found, num: old.num || found.num, from: old.from || found.from, to: old.to || found.to, unrequested: old.unrequested ?? found.unrequested } }).eq('id', (ex as any).id);
+    } else {
+      const { error } = await supabase.from('mm_doc_requests').insert({ company_id: companyId, kontragent_id: kgId, [col]: tid, doc_key: key, status: 'received',
+        files: [{ path: ing.path, side: d.side || '' }], found, received_at: new Date().toISOString() });
+      if (error) { console.error('unrequested insert', error); continue; }
+    }
+    out.push({ label: DREQ_LABEL[key], key, who: target.who, id: tid });
+    break; // один файл — один документ
+  }
+  return out;
+}
+// оборот без госномера/ПИНФЛ: прикрепить к документу того же вида, присланному этим контрагентом за последние 30 минут
+async function docAttachBack(ing: any, kgId: string) {
+  const d = (ing.documents || [])[0]; if (!d) return null;
+  const key = DREQ_KEY_OF[d.doc_type]; if (!key) return null;
+  const recent = new Date(Date.now() - 30 * 60e3).toISOString();
+  const { data } = await supabase.from('mm_doc_requests').select('id, files, transport:transport_id(plate), person:person_id(name)')
+    .eq('kontragent_id', kgId).eq('doc_key', key).eq('status', 'received').gt('received_at', recent);
+  if (!data || data.length !== 1) return null;
+  const r: any = data[0];
+  await supabase.from('mm_doc_requests').update({ files: [...(r.files || []), { path: ing.path, side: d.side || 'back' }] }).eq('id', r.id);
+  return { label: DREQ_LABEL[key], who: r.transport?.plate || r.person?.name || '' };
+}
+
+async function docRequestIntake(message: any, kgId: string, kgName: string, chatId: number, companyId = ''): Promise<boolean> {
   const photo = Array.isArray(message.photo) && message.photo.length ? message.photo[message.photo.length - 1] : null;
   const doc = message.document && /^(application\/pdf|image\/)/.test(message.document.mime_type || '') ? message.document : null;
   if (!photo && !doc) return false;
@@ -260,7 +321,7 @@ async function docRequestIntake(message: any, kgId: string, kgName: string, chat
   const { data: open } = await supabase.from('mm_doc_requests')
     .select('id, doc_key, status, files, found, received_at, person_id, transport:transport_id(plate, type), person:person_id(name)')
     .eq('kontragent_id', kgId).or(`status.eq.requested,and(status.eq.received,received_at.gt.${recent})`);
-  if (!open || !open.length || !CRON_SECRET) return false;
+  if (!CRON_SECRET) return false;
   const info = await tg('getFile', { file_id: (photo || doc).file_id });
   if (!info.ok) return false;
   const fp = info.result.file_path as string;
@@ -274,14 +335,26 @@ async function docRequestIntake(message: any, kgId: string, kgName: string, chat
   const docs: any[] = ing.documents || [];
   const matched = new Map<string, { r: any; d: any }>();
   for (const d of docs) {
-    let c = open.filter((r: any) => (DREQ_TYPES[r.doc_key] || []).includes(d.doc_type));
+    let c = (open || []).filter((r: any) => (DREQ_TYPES[r.doc_key] || []).includes(d.doc_type));
     if (!c.length) continue;
     const plates: string[] = d.plates || [];
     if (plates.length) c = c.filter((r: any) => r.transport && plates.some(p => dreqPlateMatch(p, r.transport.plate)));
     else if (c.length > 1) { const rec = c.filter((r: any) => r.status === 'received'); if (rec.length === 1) c = rec; }
     if (c.length === 1 && !matched.has(c[0].id)) matched.set(c[0].id, { r: c[0], d });
   }
-  if (!matched.size) return false;
+  if (!matched.size) {
+    // без запроса: сначала оборот к недавно присланному, потом — определить машину/человека
+    const back = await docAttachBack(ing, kgId);
+    const got = back ? [back] : (companyId ? await docIdentifyUnrequested(ing, kgId, companyId) : []);
+    if (!got.length) {
+      await fetch(`${SUPABASE_URL}/functions/v1/mm-docs?mode=trash-bot&path=${encodeURIComponent(ing.path)}`, { method: 'POST', headers: { 'x-cron-secret': CRON_SECRET } }).catch(() => null);
+      return false;
+    }
+    const txt = got.map(g => `${g.label} — ${g.who}`).join('; ');
+    await sendMessage(chatId, `✅ Получил: ${txt}. Спасибо!`);
+    await notifyOwnerChats(`📥 <b>${kgName}</b> прислал (без запроса): ${txt}.\nПроверьте на сайте → «Недостающие документы».`);
+    return true;
+  }
   const lines: string[] = [];
   const today = new Date().toISOString().slice(0, 10);
   for (const { r, d } of matched.values()) {
@@ -1110,7 +1183,7 @@ Deno.serve(async (req) => {
     }
 
     // --- Фото/файл документа по открытому запросу (mm_doc_requests) — бот распознаёт сам ---
-    try { if (await docRequestIntake(message, kgId, (existingLink as any).kontragenty?.name || '', chatId)) return new Response('ok'); }
+    try { if (await docRequestIntake(message, kgId, (existingLink as any).kontragenty?.name || '', chatId, companyId)) return new Response('ok'); }
     catch (e) { console.error('docRequestIntake', e); }
 
     // --- Произвольное сообщение: текст, фото или голос ---

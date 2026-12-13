@@ -13041,7 +13041,7 @@ function mdocRender(){
     <div style="font-weight:600;margin-bottom:6px;">📥 Прислано через бота — проверьте и запишите в карточку (${recv.length})</div>
     ${recv.map(q=>{ const t=q.transport_id?TRANSPORT.find(x=>x.id===q.transport_id):null, p=q.person_id?PEOPLE.find(x=>x.id===q.person_id):null, f=q.found||{};
       return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;padding:4px 0;border-top:1px solid var(--border);">
-        <span><b>${escapeHtml(t?t.plate:p?p.name:'?')}</b> — ${MDOC_FILE_LABEL[q.doc_key]||q.doc_key}${f.num?' '+escapeHtml(f.num):''}${f.to?' · до '+fmt(f.to):''} <span style="color:var(--text3);">(${(q.files||[]).length} файл.)</span></span>
+        <span><b>${escapeHtml(t?t.plate:p?p.name:'?')}</b> — ${MDOC_FILE_LABEL[q.doc_key]||q.doc_key}${f.num?' '+escapeHtml(f.num):''}${f.to?' · до '+fmt(f.to):''} <span style="color:var(--text3);">(${(q.files||[]).length} файл.)</span>${f.unrequested?' <span class="tag gray" style="font-size:10px;">без запроса</span>':''}</span>
         <button class="btn xs primary" onclick="mdocOpenFromRequest('${q.id}')">Проверить</button></div>`; }).join('')}
   </div>`:'';
   list.innerHTML=inboxHtml+(rows.length?`<div class="list-wrap"><table class="list-table" style="font-size:12.5px;">

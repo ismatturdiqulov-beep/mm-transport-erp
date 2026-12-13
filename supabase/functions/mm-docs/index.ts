@@ -113,6 +113,14 @@ const REQ_LABEL: Record<string, string> = { tp: 'Техпаспорт', lic: 'Л
   tacho: 'Калибровка тахографа', dopog: 'ДОПОГ', contract: 'Договор', pass: 'Паспорт', dlic: 'Права', inter: 'Загранпаспорт', mnp: 'Сертификат МНП', adr: 'ДОПОГ (водитель)', ptacho: 'Карта тахографа' };
 const REQ_NO: Record<string, string> = { tech: 'техосмотра', osago: 'ОСАГО', tp: 'техпаспорта', lic: 'лиценз. карточки', svid: 'свидетельства TIR', tacho: 'калибровки', dopog: 'ДОПОГ' };
 const REMIND_EVERY_DAYS = 3, REMIND_MAX = 5;
+// каталог — как на сайте (MDOC_CATALOG): обязательные / второстепенные по типу; договор — у «Аренда»
+const REQ_CATALOG: Record<string, { req: string[]; sec: string[] }> = {
+  'Тягач': { req: ['tp', 'lic', 'osago', 'tech'], sec: ['tacho', 'dopog'] },
+  'Полуприцеп': { req: ['tp', 'svid', 'tech'], sec: ['dopog', 'osago'] },
+  'Прицеп': { req: ['tp', 'svid', 'tech'], sec: ['dopog', 'osago'] },
+  'Фургон': { req: ['tp', 'lic', 'svid', 'osago', 'tech'], sec: ['tacho', 'dopog'] },
+  'Легковой': { req: ['tp', 'osago', 'tech'], sec: [] },
+};
 async function tg(method: string, payload: unknown) {
   const r = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   return await r.json();
@@ -228,22 +236,37 @@ Deno.serve(async (req) => {
       const path = await saveToInbox(BOT_INBOX, name, bytes);
       return Response.json({ ok: true, path, ...(await readDoc(bytes, name, req.headers.get('content-type') || '')) });
     }
+    if (mode === 'trash-bot') {
+      // бот: фото оказалось не документом — убрать из «Входящие/Бот» (в корзину Яндекса). Только эта папка.
+      const p = url.searchParams.get('path') || '';
+      if (!p.startsWith(BOT_INBOX + '/') || p.includes('..')) return Response.json({ ok: false, error: 'только Входящие/Бот' }, { status: 400 });
+      const r = await ya(`?path=${encodeURIComponent(p)}&permanently=false`, { method: 'DELETE' });
+      return Response.json({ ok: r.status === 204 || r.status === 202 || r.status === 404 });
+    }
     if (mode === 'req-create') {
       // создать запросы: машины типов types без документов docs, у контрагентов с ботом; dry=1 — только показать
       // docs=tech,osago  types=Полуприцеп,Прицеп  exclude=<id,id>  only=<kontragent_id>  send=1 — разослать
-      const docs = (url.searchParams.get('docs') || '').split(',').filter(Boolean);
+      // docs=tech,osago — конкретные; docs=required — обязательные по каталогу; docs=all — обязательные + второстепенные
+      const docsParam = url.searchParams.get('docs') || '';
+      const docs = ['required', 'all'].includes(docsParam) ? [] : docsParam.split(',').filter(Boolean);
+      const docsFor = (t: any) => {
+        if (docs.length) return docs;
+        const c = REQ_CATALOG[t.type]; if (!c) return [];
+        return [...c.req, ...(t.owner === 'Аренда' ? ['contract'] : []), ...(docsParam === 'all' ? c.sec : [])];
+      };
       const types = (url.searchParams.get('types') || '').split(',').filter(Boolean);
       const exclude = new Set((url.searchParams.get('exclude') || '').split(',').filter(Boolean));
       const only = url.searchParams.get('only') || '';
       const dry = url.searchParams.get('dry') === '1';
       const co = await adminCompanyId();
       const today = new Date().toISOString().slice(0, 10);
-      const { data: ts } = await supabaseAdmin.from('transport').select('id, plate, type, docs, active, contract_status, resp_kontragent_id').eq('company_id', co);
+      const { data: ts } = await supabaseAdmin.from('transport').select('id, plate, type, docs, active, contract_status, resp_kontragent_id, owner, techpass, contract_num').eq('company_id', co);
       const { data: open } = await supabaseAdmin.from('mm_doc_requests').select('transport_id, doc_key, status').eq('company_id', co).in('status', ['requested', 'received', 'declined']);
       const has = (t: any, k: string) => {
         const d = t.docs || {};
         if (k === 'osago') return Array.isArray(d.osago) && d.osago.some((o: any) => o && (o.num || o.to));
-        if (k === 'tp') return !!(d.tp && d.tp.num);
+        if (k === 'tp') return !!((d.tp && d.tp.num) || t.techpass);
+        if (k === 'contract') return !!t.contract_num;
         return !!(d[k] && (d[k].num || d[k].to));
       };
       const want: any[] = [];
@@ -251,7 +274,7 @@ Deno.serve(async (req) => {
         if (t.active === false || ['terminated', 'sold'].includes(t.contract_status) || !t.resp_kontragent_id) continue;
         if (types.length && !types.includes(t.type)) continue;
         if (exclude.has(t.resp_kontragent_id) || (only && t.resp_kontragent_id !== only)) continue;
-        for (const k of docs) {
+        for (const k of docsFor(t)) {
           if (has(t, k)) continue;
           if ((open || []).some((o: any) => o.transport_id === t.id && o.doc_key === k)) continue;
           want.push({ company_id: co, kontragent_id: t.resp_kontragent_id, transport_id: t.id, doc_key: k, plate: t.plate, type: t.type });
