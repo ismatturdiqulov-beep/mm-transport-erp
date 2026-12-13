@@ -131,11 +131,11 @@ function reqMessage(reqs: any[], reminder: boolean) {
   const byT = new Map<string, any[]>();
   for (const r of reqs) { const k = r.transport?.plate || r.person?.name || '?'; if (!byT.has(k)) byT.set(k, []); byT.get(k)!.push(r); }
   const many = byT.size > 1;
-  const kindOf = (r: any) => r.transport ? (/прицеп/i.test(r.transport.type || '') ? 'прицепа' : 'машины') : '';
+  const kindOf = (r: any) => r.transport ? (/прицеп/i.test(r.transport.type || '') ? 'вашего прицепа' : 'вашей машины') : 'ваших документов';
   let text = reminder ? '🔔 <b>Напоминание.</b> ' : '';
   if (!many) {
     const [plate, rs] = [...byT.entries()][0];
-    text += `${reminder ? 'В' : 'Здравствуйте! В'} карточке вашего ${kindOf(rs[0])} <b>${esc(plate)}</b> не хватает документов:\n${rs.map(r => '• ' + REQ_LABEL[r.doc_key]).join('\n')}`;
+    text += `${reminder ? 'В' : 'Здравствуйте! В'} карточке ${kindOf(rs[0])} <b>${esc(plate)}</b> не хватает документов:\n${rs.map(r => '• ' + REQ_LABEL[r.doc_key]).join('\n')}`;
   } else {
     text += `${reminder ? 'В' : 'Здравствуйте! В'} карточках вашего транспорта не хватает документов:\n${[...byT.entries()].map(([p, rs]) => `<b>${esc(p)}</b>: ${rs.map(r => REQ_LABEL[r.doc_key]).join(', ')}`).join('\n')}`;
   }
