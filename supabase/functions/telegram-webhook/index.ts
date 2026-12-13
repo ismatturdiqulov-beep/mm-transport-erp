@@ -225,6 +225,101 @@ async function relayTelegramFile(fileId: string, companyId: string): Promise<str
   return storagePath;
 }
 
+// ============================================================================
+// Запросы документов (mm_doc_requests, миграция 0105). Контрагент присылает фото —
+// файл уходит в mm-docs (Яндекс «Входящие/Бот» + распознавание), бот сам находит,
+// к какому запросу оно относится. В карточку НЕ пишем — Исмат проверяет на сайте.
+// ============================================================================
+const CRON_SECRET = Deno.env.get('CRON_SECRET');
+const DREQ_TYPES: Record<string, string[]> = { tp: ['techpass'], lic: ['license_card'], svid: ['tir_cert'], tech: ['tech_inspection'], osago: ['osago'],
+  tacho: ['tachograph_calibration'], dopog: ['dopog_vehicle'], contract: ['lease_contract', 'loan_contract'], pass: ['passport'], dlic: ['driver_license'],
+  inter: ['international_passport'], mnp: ['mnp_cert'], adr: ['adr_cert', 'other'], ptacho: ['tachograph_card'] };
+const DREQ_LABEL: Record<string, string> = { tp: 'Техпаспорт', lic: 'Лицензионная карточка', svid: 'Свидетельство TIR', tech: 'Техосмотр', osago: 'ОСАГО',
+  tacho: 'Калибровка тахографа', dopog: 'ДОПОГ', contract: 'Договор', pass: 'Паспорт', dlic: 'Права', inter: 'Загранпаспорт', mnp: 'Сертификат МНП', adr: 'ДОПОГ', ptacho: 'Карта тахографа' };
+const dreqNorm = (x: string) => String(x || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase().replace(/O/g, '0');
+const dreqDigits = (x: string) => String(x || '').replace(/\D/g, '');
+const dreqPlateMatch = (docPlate: string, cardPlate: string) => dreqNorm(docPlate) === dreqNorm(cardPlate) || (dreqDigits(docPlate).length >= 3 && dreqDigits(docPlate) === dreqDigits(cardPlate));
+// обязательный документ? (на прицепах ОСАГО второстепенное — как на сайте)
+function dreqRequired(r: any) {
+  const t = r.transport?.type || '';
+  if (r.person_id) return ['pass', 'dlic', 'inter'].includes(r.doc_key);
+  if (/прицеп/i.test(t)) return ['tp', 'svid', 'tech'].includes(r.doc_key);
+  if (t === 'Легковой') return ['tp', 'osago', 'tech'].includes(r.doc_key);
+  return ['tp', 'lic', 'svid', 'osago', 'tech', 'contract'].includes(r.doc_key);
+}
+async function notifyOwnerChats(text: string) {
+  const { data } = await supabase.from('owner_notify').select('chat_id');
+  for (const o of data || []) await sendMessage(Number(o.chat_id), text);
+}
+// true — фото принято как документ по запросу (дальше в «Диалоги» не идёт)
+async function docRequestIntake(message: any, kgId: string, kgName: string, chatId: number): Promise<boolean> {
+  const photo = Array.isArray(message.photo) && message.photo.length ? message.photo[message.photo.length - 1] : null;
+  const doc = message.document && /^(application\/pdf|image\/)/.test(message.document.mime_type || '') ? message.document : null;
+  if (!photo && !doc) return false;
+  const recent = new Date(Date.now() - 30 * 60e3).toISOString();
+  const { data: open } = await supabase.from('mm_doc_requests')
+    .select('id, doc_key, status, files, found, received_at, person_id, transport:transport_id(plate, type), person:person_id(name)')
+    .eq('kontragent_id', kgId).or(`status.eq.requested,and(status.eq.received,received_at.gt.${recent})`);
+  if (!open || !open.length || !CRON_SECRET) return false;
+  const info = await tg('getFile', { file_id: (photo || doc).file_id });
+  if (!info.ok) return false;
+  const fp = info.result.file_path as string;
+  const bytesResp = await fetch(`https://api.telegram.org/file/bot${TELEGRAM_BOT_TOKEN}/${fp}`);
+  const bytes = new Uint8Array(await bytesResp.arrayBuffer());
+  const name = doc?.file_name || (fp.split('/').pop() || 'photo.jpg');
+  const ct = doc?.mime_type || 'image/jpeg';
+  const ing = await (await fetch(`${SUPABASE_URL}/functions/v1/mm-docs?mode=ingest&name=${encodeURIComponent(name)}`,
+    { method: 'POST', headers: { 'x-cron-secret': CRON_SECRET, 'content-type': ct }, body: bytes })).json().catch(() => null);
+  if (!ing?.ok) return false;
+  const docs: any[] = ing.documents || [];
+  const matched = new Map<string, { r: any; d: any }>();
+  for (const d of docs) {
+    let c = open.filter((r: any) => (DREQ_TYPES[r.doc_key] || []).includes(d.doc_type));
+    if (!c.length) continue;
+    const plates: string[] = d.plates || [];
+    if (plates.length) c = c.filter((r: any) => r.transport && plates.some(p => dreqPlateMatch(p, r.transport.plate)));
+    else if (c.length > 1) { const rec = c.filter((r: any) => r.status === 'received'); if (rec.length === 1) c = rec; }
+    if (c.length === 1 && !matched.has(c[0].id)) matched.set(c[0].id, { r: c[0], d });
+  }
+  if (!matched.size) return false;
+  const lines: string[] = [];
+  const today = new Date().toISOString().slice(0, 10);
+  for (const { r, d } of matched.values()) {
+    const old = r.found || {};
+    const found = {
+      doc_type: d.doc_type || old.doc_type, num: old.num || d.number || '', from: old.from || d.issued || '', to: old.to || d.expires || '',
+      plates: [...new Set([...(old.plates || []), ...(d.plates || [])])], person: old.person || d.person || '',
+      confidence: old.confidence === 'low' || d.confidence === 'low' ? 'low' : (d.confidence || old.confidence || ''),
+    };
+    const files = [...(r.files || []), { path: ing.path, side: d.side || '' }];
+    await supabase.from('mm_doc_requests').update({ status: 'received', files, found, received_at: new Date().toISOString() }).eq('id', r.id);
+    const who = r.transport?.plate || r.person?.name || '';
+    lines.push(`${DREQ_LABEL[r.doc_key]} на ${who}${found.to ? ', до ' + fmtDate(found.to) : ''}${found.to && found.to < today ? ' — ⚠️ срок истёк, если есть действующий — пришлите его' : ''}`);
+  }
+  await sendMessage(chatId, `✅ Получил: ${lines.join('; ')}. Спасибо!`);
+  await notifyOwnerChats(`📥 <b>${kgName}</b> прислал: ${lines.join('; ')}.\nПроверьте на сайте → «Недостающие документы».`);
+  return true;
+}
+async function docRequestDecline(cq: any, reqId: string) {
+  const chatId: number = cq.message.chat.id;
+  const { data: r } = await supabase.from('mm_doc_requests')
+    .select('id, kontragent_id, doc_key, status, person_id, transport:transport_id(plate, type), person:person_id(name), kontragent:kontragent_id(name)').eq('id', reqId).maybeSingle();
+  const { data: link } = await supabase.from('telegram_links').select('kontragent_id').eq('telegram_user_id', chatId).eq('active', true).maybeSingle();
+  if (!r || !link || link.kontragent_id !== (r as any).kontragent_id) { await tg('answerCallbackQuery', { callback_query_id: cq.id, text: 'Запрос не найден' }); return; }
+  // убрать нажатую кнопку из сообщения
+  const kb = (cq.message.reply_markup?.inline_keyboard || []).filter((row: any[]) => !row.some(b => b.callback_data === cq.data));
+  await tg('editMessageReplyMarkup', { chat_id: chatId, message_id: cq.message.message_id, reply_markup: { inline_keyboard: kb } });
+  const who = (r as any).transport?.plate || (r as any).person?.name || '';
+  if ((r as any).status !== 'requested') { await tg('answerCallbackQuery', { callback_query_id: cq.id, text: 'Уже учтено' }); return; }
+  await supabase.from('mm_doc_requests').update({ status: 'declined', declined_at: new Date().toISOString() }).eq('id', reqId);
+  await tg('answerCallbackQuery', { callback_query_id: cq.id, text: 'Принято' });
+  const req = dreqRequired(r);
+  await sendMessage(chatId, req
+    ? `Понял: ${DREQ_LABEL[(r as any).doc_key]} на ${who} нет. Это обязательный документ — сообщу диспетчеру.`
+    : `Понял: ${DREQ_LABEL[(r as any).doc_key]} на ${who} нет. Больше не спрашиваю.`);
+  if (req) await notifyOwnerChats(`❌ <b>${(r as any).kontragent?.name || ''}</b>: ${DREQ_LABEL[(r as any).doc_key]} на ${who} — нет (обязательный документ).`);
+}
+
 async function createDriverMessage(opts: {
   companyId: string; telegramLinkId: string | null; fleetId: string | null;
   messageText: string | null; photoPath: string | null; voicePath: string | null;
@@ -758,6 +853,8 @@ Deno.serve(async (req) => {
     const cq = update.callback_query;
     if (await qeCallback(cq)) return new Response('ok');
     const chatId: number = cq.message.chat.id;
+    const dnoneM = /^dnone:([0-9a-f-]+)$/.exec(cq.data || '');
+    if (dnoneM) { await docRequestDecline(cq, dnoneM[1]); return new Response('ok'); }
     const docvehM = /^docveh:([0-9a-f-]+):([0-9a-f-]+)$/.exec(cq.data || '');
     const taskM = /^task_toggle:([0-9a-f-]+)$/.exec(cq.data || '');
     const cardM = /^fleetcard:(brief|full):([0-9a-f-]+)$/.exec(cq.data || '');
@@ -1011,6 +1108,10 @@ Deno.serve(async (req) => {
       await sendMessage(chatId, docsText, kb);
       return new Response('ok');
     }
+
+    // --- Фото/файл документа по открытому запросу (mm_doc_requests) — бот распознаёт сам ---
+    try { if (await docRequestIntake(message, kgId, (existingLink as any).kontragenty?.name || '', chatId)) return new Response('ok'); }
+    catch (e) { console.error('docRequestIntake', e); }
 
     // --- Произвольное сообщение: текст, фото или голос ---
     const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;

@@ -6425,7 +6425,7 @@ function deleteDozCountry(id){ if(!confirm('Удалить страну?')) retu
 
 // ============ RENDER FUNCTIONS ============
 function renderPage(id){
-  const map={dashboard:renderDashboard,deadlines:renderDeadlines,settings:renderSettings,tir:renderTir,dozvol:renderDozvPage,documents:renderDocumentsPage,tenants:renderTenants,kassa:renderKassa,fleet:renderFleet,trips:renderTrips,people:renderPeople,transport:renderTransport,maintenance:renderMaintenance,finance:renderFinance,reports:renderReports,'driver-messages':renderDriverMessages,'owner-tasks':renderOwnerTasks,audit:renderAudit,shares:renderShares,'missing-docs':mdocRender};
+  const map={dashboard:renderDashboard,deadlines:renderDeadlines,settings:renderSettings,tir:renderTir,dozvol:renderDozvPage,documents:renderDocumentsPage,tenants:renderTenants,kassa:renderKassa,fleet:renderFleet,trips:renderTrips,people:renderPeople,transport:renderTransport,maintenance:renderMaintenance,finance:renderFinance,reports:renderReports,'driver-messages':renderDriverMessages,'owner-tasks':renderOwnerTasks,audit:renderAudit,shares:renderShares,'missing-docs':()=>{mdocReqLoaded=false;mdocRender();}};
   if(map[id]) map[id]();
 }
 
@@ -12778,8 +12778,18 @@ function mdocUnits(){
     u.expReq=r.filter(x=>x.has&&x.to&&x.to<todayStr).map(x=>x.k);
     u.missSec=s.filter(x=>!x.has).map(x=>x.k);
     u.expSec=s.filter(x=>x.has&&x.to&&x.to<todayStr).map(x=>x.k);
+    // запросы через бота: второстепенный с ответом «нет» — не показываем
+    u.reqOf=k=>MDOC_REQ.find(q=>(u.kind==='t'?q.transport_id:q.person_id)===u.id&&q.doc_key===k);
+    u.missSec=u.missSec.filter(k=>u.reqOf(k)?.status!=='declined');
   });
   return units;
+}
+// открытые запросы документов у контрагентов (mm_doc_requests; создаёт и напоминает бот/функция mm-docs)
+let MDOC_REQ=[], mdocReqLoaded=false;
+async function mdocLoadReqs(){
+  const { data, error } = await sbClient.from('mm_doc_requests').select('id,transport_id,person_id,doc_key,status,asked_at,reminders,files,found,received_at').in('status',['requested','received','declined']);
+  if(error){ console.error('mm_doc_requests', error); return; }
+  MDOC_REQ=data||[]; mdocReqLoaded=true;
 }
 // ---- Файлы на Яндекс Диске + загрузка с распознаванием (функция mm-docs, вход — сессия администратора ММ) ----
 const MDOC_AI_TYPE={tp:['techpass'],lic:['license_card'],svid:['tir_cert'],tech:['tech_inspection'],osago:['osago'],tacho:['tachograph_calibration'],dopog:['dopog_vehicle'],
@@ -12855,7 +12865,31 @@ function mdocOpenUpload(kind,id,key){
 }
 async function mdocUploadCancel(){
   const up=mdocUp; mdocUp=null; closeModal('modal-mdoc-upload');
+  if(up&&up.reqId) return; // присланное через бота остаётся ждать проверки
   if(up&&up.files.length&&!up.done) for(const f of up.files){ try{ await mdocCall({mode:'trash',path:f.path}); }catch(e){} }
+}
+// документ, присланный контрагентом через бота → то же окно проверки
+function mdocOpenFromRequest(reqId){
+  const q=MDOC_REQ.find(x=>x.id===reqId); if(!q) return;
+  const kind=q.transport_id?'t':'p', id=q.transport_id||q.person_id;
+  mdocOpenUpload(kind,id,q.doc_key);
+  const fd=q.found||{};
+  mdocUp.reqId=reqId;
+  mdocUp.files=(q.files||[]).map(f=>({path:f.path,ext:(f.path.match(/\.[A-Za-z0-9]+$/)||['.jpg'])[0].toLowerCase(),note:'',
+    docs:[{doc_type:fd.doc_type,side:f.side,number:fd.num,issued:fd.from,expires:fd.to,plates:fd.plates||[],person:fd.person,confidence:fd.confidence}]}));
+  document.getElementById('mdu-title').textContent='📥 Прислано через бота';
+  document.getElementById('mdu-files').closest('.form-row').innerHTML='<label>Файлы от контрагента</label>'+mdocUp.files.map((f,i)=>
+    `<a href="#" onclick="mdocOpenFile('${escapeHtml(f.path.replace('app:/Документы/','')).replace(/'/g,'&#39;')}');return false;" style="margin-right:10px;color:var(--accent2);">📄 файл ${i+1}${f.docs[0].side==='back'?' (оборот)':''}</a>`).join('');
+  mdocShowFound();
+  document.getElementById('mdu-foot').insertAdjacentHTML('afterbegin','<button class="btn danger" onclick="mdocRejectRequest()">✕ Не тот документ</button>');
+}
+async function mdocRejectRequest(){
+  const up=mdocUp; if(!up||!up.reqId) return;
+  if(!confirm('Удалить присланные файлы и снова ждать документ от контрагента?')) return;
+  for(const f of up.files){ try{ await mdocCall({mode:'trash',path:f.path}); }catch(e){} }
+  const { error } = await sbClient.from('mm_doc_requests').update({status:'requested',files:[],found:null,received_at:null}).eq('id',up.reqId);
+  if(error){ alert('Ошибка: '+error.message); return; }
+  mdocUp=null; closeModal('modal-mdoc-upload'); await mdocLoadReqs(); mdocRender(); toast('Запрос снова открыт');
 }
 const mdocNorm=s=>String(s||'').replace(/[^0-9A-Za-z]/g,'').toUpperCase();
 async function mdocUploadRead(){
@@ -12933,6 +12967,8 @@ async function mdocUploadSave(writeCard){
       const r=await (await mdocCall({mode:'place',from:f.path,to:`app:/Документы/${u.folder}/${base}${back?' — оборот':''}${f.ext}`})).json();
       if(!r.ok) throw new Error('файл не сохранён: '+(r.error||''));
     }
+    if(up.reqId){ const { error } = await sbClient.from('mm_doc_requests').update({status:'done',done_at:new Date().toISOString()}).eq('id',up.reqId); if(error) console.error(error); }
+    if(writeCard||up.reqId) await mdocLoadReqs();
     up.done=true; mdocUp=null; closeModal('modal-mdoc-upload');
     toast(writeCard?'Записано в карточку, файл сохранён':'Файл сохранён');
     if(document.getElementById('mdoc-files-'+up.id)) mdocLoadFiles(up.kind,up.id);
@@ -12972,6 +13008,7 @@ async function mdocWriteCard(u,key,num,from,to,contractType){
 function mdocSetDoc(k){ mdocDocFilter=mdocDocFilter===k?'':k; mdocRender(); }
 function mdocRender(){
   const list=document.getElementById('mdoc-list'); if(!list) return;
+  if(!mdocReqLoaded){ mdocReqLoaded=true; mdocLoadReqs().then(mdocRender); }
   const kind=document.getElementById('mdoc-kind').value;
   const q=(document.getElementById('mdoc-search').value||'').toLowerCase().replace(/\s+/g,'');
   const withSec=document.getElementById('mdoc-sec').checked;
@@ -12988,8 +13025,15 @@ function mdocRender(){
   if(mdocDocFilter) rows=rows.filter(u=>keysOf(u).includes(mdocDocFilter));
   rows.sort((a,b)=>(b.missReq.length+b.expReq.length)-(a.missReq.length+a.expReq.length)||a.name.localeCompare(b.name));
   const all=mdocUnits(), bad=all.filter(u=>u.missReq.length||u.expReq.length);
-  document.getElementById('mdoc-sub').textContent=`Обязательных документов не хватает у ${bad.length} из ${all.length} (транспорт и водители). Нажмите строку — откроется карточка.`;
-  const chip=(k,c,t)=>`<span class="tag ${c}" style="font-size:10.5px;margin:1px 2px 1px 0;cursor:pointer;" title="${t} — нажмите, чтобы загрузить" onclick="event.stopPropagation();mdocOpenUpload('${cu.kind}','${cu.id}','${k}')">${MDOC_NAMES[k]} 📤</span>`;
+  const recvN=MDOC_REQ.filter(q=>q.status==='received').length, askN=MDOC_REQ.filter(q=>q.status==='requested').length;
+  document.getElementById('mdoc-sub').textContent=`Обязательных документов не хватает у ${bad.length} из ${all.length} (транспорт и водители).${askN?` Запрошено через бота: ${askN}.`:''}${recvN?` 📥 Прислано, ждёт проверки: ${recvN}.`:''} Нажмите строку — откроется карточка.`;
+  const chip=(k,c,t)=>{
+    const q=cu.reqOf(k);
+    if(q&&q.status==='received') return `<span class="tag blue" style="font-size:10.5px;margin:1px 2px 1px 0;cursor:pointer;" title="контрагент прислал через бота — нажмите, чтобы проверить" onclick="event.stopPropagation();mdocOpenFromRequest('${q.id}')">${MDOC_NAMES[k]} 📥 прислан</span>`;
+    const extra=q&&q.status==='declined'?' · нет у контрагента':q&&q.status==='requested'?' ⏳':'';
+    const tt=q&&q.status==='requested'?`${t}; запрошен через бота ${fmt(q.asked_at)}, напоминаний: ${q.reminders}`:q&&q.status==='declined'?`${t}; контрагент ответил, что документа нет`:t;
+    return `<span class="tag ${c}" style="font-size:10.5px;margin:1px 2px 1px 0;cursor:pointer;" title="${tt} — нажмите, чтобы загрузить" onclick="event.stopPropagation();mdocOpenUpload('${cu.kind}','${cu.id}','${k}')">${MDOC_NAMES[k]}${extra} 📤</span>`;
+  };
   let cu=null;
   list.innerHTML=rows.length?`<div class="list-wrap"><table class="list-table" style="font-size:12.5px;">
     <thead><tr><th>Кто / что</th><th>Ответственный</th><th>Нет / просрочено</th></tr></thead>

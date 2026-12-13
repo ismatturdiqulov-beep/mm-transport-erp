@@ -93,7 +93,60 @@ async function mkdir(path: string): Promise<string> {
   throw new Error(`mkdir ${path}: ${r.status} ${await r.text()}`);
 }
 const SITE_INBOX = DOCS_ROOT + '/Входящие/Сайт';
-const siteZone = (p: string) => [DOCS_ROOT + '/Транспорт/', DOCS_ROOT + '/Сотрудники/', SITE_INBOX + '/'].some(z => p.startsWith(z)) && !p.includes('..');
+const BOT_INBOX = DOCS_ROOT + '/Входящие/Бот';
+const siteZone = (p: string) => [DOCS_ROOT + '/Транспорт/', DOCS_ROOT + '/Сотрудники/', SITE_INBOX + '/', BOT_INBOX + '/'].some(z => p.startsWith(z)) && !p.includes('..');
+const inboxZone = (p: string) => (p.startsWith(SITE_INBOX + '/') || p.startsWith(BOT_INBOX + '/')) && !p.includes('..');
+async function saveToInbox(inbox: string, name: string, bytes: Uint8Array) {
+  await mkdir(DOCS_ROOT + '/Входящие'); await mkdir(inbox);
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const path = `${inbox}/${stamp}-${crypto.randomUUID().slice(0, 6)}-${name.replace(/[\/\\:*?"<>|]/g, '-').slice(-80)}`;
+  const u = await ya(`/upload?path=${encodeURIComponent(path)}&overwrite=false`);
+  if (!u.ok) throw new Error(`upload link: ${u.status} ${await u.text()}`);
+  const put = await fetch((await u.json()).href, { method: 'PUT', body: bytes });
+  if (put.status !== 201 && put.status !== 202) throw new Error(`upload: ${put.status}`);
+  return path;
+}
+
+// ---- Запросы документов у контрагентов через бота (таблица mm_doc_requests, миграция 0105) ----
+const TELEGRAM_BOT_TOKEN = Deno.env.get('TELEGRAM_BOT_TOKEN')!;
+const REQ_LABEL: Record<string, string> = { tp: 'Техпаспорт', lic: 'Лицензионная карточка', svid: 'Свидетельство о допущении TIR', tech: 'Техосмотр', osago: 'ОСАГО',
+  tacho: 'Калибровка тахографа', dopog: 'ДОПОГ', contract: 'Договор', pass: 'Паспорт', dlic: 'Права', inter: 'Загранпаспорт', mnp: 'Сертификат МНП', adr: 'ДОПОГ (водитель)', ptacho: 'Карта тахографа' };
+const REQ_NO: Record<string, string> = { tech: 'техосмотра', osago: 'ОСАГО', tp: 'техпаспорта', lic: 'лиценз. карточки', svid: 'свидетельства TIR', tacho: 'калибровки', dopog: 'ДОПОГ' };
+const REMIND_EVERY_DAYS = 3, REMIND_MAX = 5;
+async function tg(method: string, payload: unknown) {
+  const r = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  return await r.json();
+}
+const esc = (x: string) => String(x || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' } as any)[c]);
+// одно сообщение на контрагента: все его открытые запросы, по машинам; кнопка «❌ Нет …» на каждый документ
+function reqMessage(reqs: any[], reminder: boolean) {
+  const byT = new Map<string, any[]>();
+  for (const r of reqs) { const k = r.transport?.plate || r.person?.name || '?'; if (!byT.has(k)) byT.set(k, []); byT.get(k)!.push(r); }
+  const many = byT.size > 1;
+  const kindOf = (r: any) => r.transport ? (/прицеп/i.test(r.transport.type || '') ? 'прицепа' : 'машины') : '';
+  let text = reminder ? '🔔 <b>Напоминание.</b> ' : '';
+  if (!many) {
+    const [plate, rs] = [...byT.entries()][0];
+    text += `${reminder ? 'В' : 'Здравствуйте! В'} карточке вашего ${kindOf(rs[0])} <b>${esc(plate)}</b> не хватает документов:\n${rs.map(r => '• ' + REQ_LABEL[r.doc_key]).join('\n')}`;
+  } else {
+    text += `${reminder ? 'В' : 'Здравствуйте! В'} карточках вашего транспорта не хватает документов:\n${[...byT.entries()].map(([p, rs]) => `<b>${esc(p)}</b>: ${rs.map(r => REQ_LABEL[r.doc_key]).join(', ')}`).join('\n')}`;
+  }
+  text += '\n\nПришлите, пожалуйста, сюда фото каждого документа (обе стороны). Если документа нет — нажмите кнопку ниже.';
+  const buttons = reqs.map(r => [{ text: `❌ Нет ${REQ_NO[r.doc_key] || REQ_LABEL[r.doc_key]}${many ? ' — ' + (r.transport?.plate || r.person?.name || '') : ''}`.slice(0, 60), callback_data: `dnone:${r.id}` }]);
+  return { text, reply_markup: { inline_keyboard: buttons } };
+}
+async function kgChats(kontragentId: string): Promise<number[]> {
+  const { data } = await supabaseAdmin.from('telegram_links').select('telegram_user_id').eq('kontragent_id', kontragentId).eq('active', true).not('telegram_user_id', 'is', null);
+  return (data || []).map((x: any) => Number(x.telegram_user_id));
+}
+async function ownerChats(): Promise<number[]> {
+  return ((await supabaseAdmin.from('owner_notify').select('chat_id')).data || []).map((x: any) => Number(x.chat_id));
+}
+async function adminCompanyId() {
+  const { data } = await supabaseAdmin.from('companies').select('id').eq('account_type', 'admin').single();
+  return data!.id as string;
+}
+const REQ_SELECT = 'id, kontragent_id, doc_key, status, asked_at, reminders, last_reminded_at, owner_notified_at, transport:transport_id(plate, type), person:person_id(name), kontragent:kontragent_id(name)';
 async function readPath(p: string) {
   const r = await ya(`/download?path=${encodeURIComponent(p)}`);
   if (!r.ok) throw new Error(`download ${p}: ${r.status} ${await r.text()}`);
@@ -123,21 +176,15 @@ Deno.serve(async (req) => {
         const name = (url.searchParams.get('name') || 'file').replace(/[\/\\:*?"<>|]/g, '-').slice(-80);
         const bytes = new Uint8Array(await req.arrayBuffer());
         if (!bytes.length || bytes.length > 20_000_000) return J({ ok: false, error: 'файл пустой или больше 20 МБ' }, 400);
-        await mkdir(DOCS_ROOT + '/Входящие'); await mkdir(SITE_INBOX);
-        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-        const path = `${SITE_INBOX}/${stamp}-${crypto.randomUUID().slice(0, 6)}-${name}`;
-        const u = await ya(`/upload?path=${encodeURIComponent(path)}&overwrite=false`);
-        if (!u.ok) throw new Error(`upload link: ${u.status} ${await u.text()}`);
-        const put = await fetch((await u.json()).href, { method: 'PUT', body: bytes });
-        if (put.status !== 201 && put.status !== 202) throw new Error(`upload: ${put.status}`);
+        const path = await saveToInbox(SITE_INBOX, name, bytes);
         const info = url.searchParams.get('read') === '0' ? { documents: [] } : await readDoc(bytes, name, req.headers.get('content-type') || '');
         return J({ ok: true, path, ...info });
       }
       if (mode === 'place') {
         // разложить загруженный файл из «Входящие/Сайт» в папку карточки (без перезаписи: занято → «(2)», «(3)»…)
         const from = url.searchParams.get('from') || '', to = url.searchParams.get('to') || '';
-        if (!from.startsWith(SITE_INBOX + '/') || from.includes('..')) return J({ ok: false, error: 'только из Входящие/Сайт' }, 400);
-        if (!siteZone(to) || to.startsWith(SITE_INBOX)) return J({ ok: false, error: 'только в Транспорт/Сотрудники' }, 400);
+        if (!inboxZone(from)) return J({ ok: false, error: 'только из Входящие/Сайт или Входящие/Бот' }, 400);
+        if (!siteZone(to) || to.startsWith(DOCS_ROOT + '/Входящие/')) return J({ ok: false, error: 'только в Транспорт/Сотрудники' }, 400);
         const parts = to.slice(DOCS_ROOT.length + 1).split('/').slice(0, -1);
         let acc = DOCS_ROOT; for (const p of parts) { acc += '/' + p; await mkdir(acc); }
         const dot = to.lastIndexOf('.'), base = dot > to.lastIndexOf('/') ? to.slice(0, dot) : to, ext = dot > to.lastIndexOf('/') ? to.slice(dot) : '';
@@ -152,7 +199,7 @@ Deno.serve(async (req) => {
       if (mode === 'trash') {
         // отмена загрузки — только свои файлы из «Входящие/Сайт» (в корзину Яндекса, не навсегда)
         const p = url.searchParams.get('path') || '';
-        if (!p.startsWith(SITE_INBOX + '/') || p.includes('..')) return J({ ok: false, error: 'только из Входящие/Сайт' }, 400);
+        if (!inboxZone(p)) return J({ ok: false, error: 'только из Входящие/Сайт или Входящие/Бот' }, 400);
         const r = await ya(`?path=${encodeURIComponent(p)}&permanently=false`, { method: 'DELETE' });
         if (r.status !== 204 && r.status !== 202 && r.status !== 404) throw new Error(`trash: ${r.status}`);
         return J({ ok: true });
@@ -172,6 +219,88 @@ Deno.serve(async (req) => {
         return new Response(f.body, { headers: { ...cors, 'content-type': f.headers.get('content-type') || 'application/octet-stream' } });
       }
       return J({ ok: false, error: 'режим недоступен' }, 400);
+    }
+    if (mode === 'ingest') {
+      // файл от бота → «Входящие/Бот» + распознавание
+      const name = url.searchParams.get('name') || 'file';
+      const bytes = new Uint8Array(await req.arrayBuffer());
+      if (!bytes.length || bytes.length > 20_000_000) return Response.json({ ok: false, error: 'файл пустой или больше 20 МБ' });
+      const path = await saveToInbox(BOT_INBOX, name, bytes);
+      return Response.json({ ok: true, path, ...(await readDoc(bytes, name, req.headers.get('content-type') || '')) });
+    }
+    if (mode === 'req-create') {
+      // создать запросы: машины типов types без документов docs, у контрагентов с ботом; dry=1 — только показать
+      // docs=tech,osago  types=Полуприцеп,Прицеп  exclude=<id,id>  only=<kontragent_id>  send=1 — разослать
+      const docs = (url.searchParams.get('docs') || '').split(',').filter(Boolean);
+      const types = (url.searchParams.get('types') || '').split(',').filter(Boolean);
+      const exclude = new Set((url.searchParams.get('exclude') || '').split(',').filter(Boolean));
+      const only = url.searchParams.get('only') || '';
+      const dry = url.searchParams.get('dry') === '1';
+      const co = await adminCompanyId();
+      const today = new Date().toISOString().slice(0, 10);
+      const { data: ts } = await supabaseAdmin.from('transport').select('id, plate, type, docs, active, contract_status, resp_kontragent_id').eq('company_id', co);
+      const { data: open } = await supabaseAdmin.from('mm_doc_requests').select('transport_id, doc_key, status').eq('company_id', co).in('status', ['requested', 'received', 'declined']);
+      const has = (t: any, k: string) => {
+        const d = t.docs || {};
+        if (k === 'osago') return Array.isArray(d.osago) && d.osago.some((o: any) => o && (o.num || o.to));
+        if (k === 'tp') return !!(d.tp && d.tp.num);
+        return !!(d[k] && (d[k].num || d[k].to));
+      };
+      const want: any[] = [];
+      for (const t of ts || []) {
+        if (t.active === false || ['terminated', 'sold'].includes(t.contract_status) || !t.resp_kontragent_id) continue;
+        if (types.length && !types.includes(t.type)) continue;
+        if (exclude.has(t.resp_kontragent_id) || (only && t.resp_kontragent_id !== only)) continue;
+        for (const k of docs) {
+          if (has(t, k)) continue;
+          if ((open || []).some((o: any) => o.transport_id === t.id && o.doc_key === k)) continue;
+          want.push({ company_id: co, kontragent_id: t.resp_kontragent_id, transport_id: t.id, doc_key: k, plate: t.plate, type: t.type });
+        }
+      }
+      // только контрагенты, подключённые к боту
+      const kgIds = [...new Set(want.map(w => w.kontragent_id))];
+      const chats: Record<string, number[]> = {};
+      for (const k of kgIds) chats[k] = await kgChats(k);
+      const { data: kgs } = await supabaseAdmin.from('kontragenty').select('id, name').in('id', kgIds.length ? kgIds : ['00000000-0000-0000-0000-000000000000']);
+      const nameOf = (id: string) => (kgs || []).find((k: any) => k.id === id)?.name || id;
+      const report: any[] = [];
+      for (const k of kgIds) {
+        const rows = want.filter(w => w.kontragent_id === k);
+        if (!chats[k].length) { report.push({ kontragent: nameOf(k), skipped: 'нет бота', docs: rows.map(r => r.plate + ' ' + r.doc_key) }); continue; }
+        const preview = reqMessage(rows.map((r, i) => ({ ...r, id: 'preview' + i, transport: { plate: r.plate, type: r.type } })), false);
+        if (dry) { report.push({ kontragent: nameOf(k), chats: chats[k].length, text: preview.text, buttons: preview.reply_markup.inline_keyboard.map((b: any) => b[0].text) }); continue; }
+        const { data: ins, error } = await supabaseAdmin.from('mm_doc_requests').insert(rows.map(({ plate, type, ...r }) => r)).select(REQ_SELECT);
+        if (error) { report.push({ kontragent: nameOf(k), error: error.message }); continue; }
+        const m = reqMessage(ins!, false);
+        let sent = 0;
+        for (const c of chats[k]) { const r = await tg('sendMessage', { chat_id: c, text: m.text, parse_mode: 'HTML', reply_markup: m.reply_markup }); if (r.ok) sent++; }
+        report.push({ kontragent: nameOf(k), requests: ins!.length, sent });
+      }
+      return Response.json({ ok: true, dry, report });
+    }
+    if (mode === 'req-remind') {
+      // ежедневно: напоминание через каждые 3 дня, до 5 раз; после 5-го без ответа (ещё через 3 дня) — Исмату
+      const now = Date.now(), due = (iso: string) => now - new Date(iso).getTime() >= REMIND_EVERY_DAYS * 86400e3 - 3600e3;
+      const { data: reqs } = await supabaseAdmin.from('mm_doc_requests').select(REQ_SELECT).eq('status', 'requested');
+      const byKg = new Map<string, any[]>();
+      for (const r of reqs || []) { if (!byKg.has(r.kontragent_id)) byKg.set(r.kontragent_id, []); byKg.get(r.kontragent_id)!.push(r); }
+      const stale: any[] = [], out: any[] = [];
+      for (const [kg, rs] of byKg) {
+        const toRemind = rs.filter(r => r.reminders < REMIND_MAX && due(r.last_reminded_at || r.asked_at));
+        stale.push(...rs.filter(r => r.reminders >= REMIND_MAX && !r.owner_notified_at && due(r.last_reminded_at || r.asked_at)));
+        if (!toRemind.length) continue;
+        const m = reqMessage(toRemind, true);
+        let sent = 0;
+        for (const c of await kgChats(kg)) { const x = await tg('sendMessage', { chat_id: c, text: m.text, parse_mode: 'HTML', reply_markup: m.reply_markup }); if (x.ok) sent++; }
+        for (const r of toRemind) await supabaseAdmin.from('mm_doc_requests').update({ reminders: r.reminders + 1, last_reminded_at: new Date().toISOString() }).eq('id', r.id);
+        out.push({ kontragent: rs[0].kontragent?.name, reminded: toRemind.length, sent });
+      }
+      if (stale.length) {
+        const text = `📎 <b>Не присылают документы</b> (5 напоминаний без ответа):\n${stale.map(r => `• ${esc(r.kontragent?.name)} — ${REQ_LABEL[r.doc_key]} ${esc(r.transport?.plate || r.person?.name || '')}`).join('\n')}`;
+        for (const c of await ownerChats()) await tg('sendMessage', { chat_id: c, text, parse_mode: 'HTML' });
+        for (const r of stale) await supabaseAdmin.from('mm_doc_requests').update({ owner_notified_at: new Date().toISOString() }).eq('id', r.id);
+      }
+      return Response.json({ ok: true, reminded: out, owner_notified: stale.length });
     }
     if (mode === 'init') {
       const res: Record<string, string> = {};
