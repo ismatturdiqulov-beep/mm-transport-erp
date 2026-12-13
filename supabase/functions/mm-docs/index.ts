@@ -39,6 +39,17 @@ Deno.serve(async (req) => {
       if (!p.startsWith(DOCS_ROOT)) return Response.json({ ok: false, error: 'только внутри папки документов' }, { status: 400 });
       return Response.json({ ok: true, ...(await list(p)) });
     }
+    if (mode === 'get') {
+      // скачать файл (для разбора документов) — только внутри папки документов
+      const p = url.searchParams.get('path') || '';
+      if (!p.startsWith(DOCS_ROOT + '/')) return Response.json({ ok: false, error: 'только внутри папки документов' }, { status: 400 });
+      const r = await ya(`/download?path=${encodeURIComponent(p)}`);
+      if (!r.ok) throw new Error(`download ${p}: ${r.status} ${await r.text()}`);
+      const { href } = await r.json();
+      const f = await fetch(href);
+      if (!f.ok) throw new Error(`download ${p}: ${f.status}`);
+      return new Response(f.body, { headers: { 'content-type': f.headers.get('content-type') || 'application/octet-stream' } });
+    }
     return Response.json({ ok: false, error: 'неизвестный режим' }, { status: 400 });
   } catch (e) {
     return Response.json({ ok: false, error: String((e as Error).message || e) }, { status: 500 });
