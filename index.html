@@ -2325,6 +2325,15 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
   </div>
 </div>
 
+<!-- ЗАГРУЗКА ДОКУМЕНТА (Яндекс Диск + распознавание) -->
+<div class="overlay" id="modal-mdoc-upload">
+  <div class="modal" style="max-width:560px;">
+    <div class="modal-head"><h3 id="mdu-title">📤 Загрузить документ</h3><span class="modal-close" onclick="mdocUploadCancel()">×</span></div>
+    <div class="modal-body" id="mdu-body"></div>
+    <div class="modal-foot" id="mdu-foot"></div>
+  </div>
+</div>
+
 <!-- TRANSPORT DETAIL -->
 <div class="overlay" id="modal-transport-detail">
   <div class="modal detail-modal">
@@ -7394,7 +7403,9 @@ function openPersonDetail(id){
     </div></div>`:''}
     ${poaRec?`<div class="ds-block"><h4>Доверенность</h4><div class="ds-grid">
       <div class="ds-field"><div class="df-label">№ ${poaRec.num}</div><div class="df-val"><span class="tag ${isExp(poaRec.expires)?'red':expSoon(poaRec.expires)?'amber':'green'}">${fmt(poaRec.expires)}</span></div></div>
-    </div></div>`:''}`;
+    </div></div>`:''}
+    ${mdocFilesBlock('p',p.id)}`;
+  mdocLoadFiles('p',p.id);
   document.getElementById('person-detail-foot').innerHTML=`
     <button class="btn" onclick="closeModal('modal-person-detail')">Закрыть</button>
     <button class="btn ${p.active?'danger':'green-btn'}" onclick="togglePersonActive('${p.id}')">${p.active?'Деактивировать':'Активировать'}</button>
@@ -7464,7 +7475,9 @@ function openTransportDetail(id){
     ${tirs.length||dozv.length?`<div class="ds-block"><h4>Активные документы</h4>
       ${tirs.map(x=>`<div style="font-size:12px;padding:6px 0;border-bottom:1px solid var(--border)">ТИР: <b class="mono">${x.num}</b> · ${x.person} · до ${fmt(x.expires)}</div>`).join('')}
       ${dozv.map(x=>`<div style="font-size:12px;padding:6px 0;border-bottom:1px solid var(--border)">ДОЗВОЛ: <b>${x.num}</b> (${x.country}) · ${x.person}</div>`).join('')}
-    </div>`:''}`;
+    </div>`:''}
+    ${mdocFilesBlock('t',t.id)}`;
+  mdocLoadFiles('t',t.id);
   const mileage = getTransportMileage(t.id);
   const maintSt = getTransportMaintStatus(t.id);
   document.getElementById('transport-detail-foot').innerHTML=`
@@ -12768,6 +12781,194 @@ function mdocUnits(){
   });
   return units;
 }
+// ---- Файлы на Яндекс Диске + загрузка с распознаванием (функция mm-docs, вход — сессия администратора ММ) ----
+const MDOC_AI_TYPE={tp:['techpass'],lic:['license_card'],svid:['tir_cert'],tech:['tech_inspection'],osago:['osago'],tacho:['tachograph_calibration'],dopog:['dopog_vehicle'],
+  contract:['lease_contract','loan_contract'],pass:['passport'],dlic:['driver_license'],inter:['international_passport'],mnp:['mnp_cert'],adr:['adr_cert','other'],ptacho:['tachograph_card']};
+const MDOC_FILE_LABEL={tp:'Техпаспорт',lic:'Лицензионная карточка',svid:'Свидетельство о допущении TIR',tech:'Техосмотр',osago:'ОСАГО',tacho:'Калибровка тахографа',dopog:'ДОПОГ ТС',contract:'Договор',
+  pass:'Паспорт',dlic:'Права',inter:'Загранпаспорт',mnp:'Сертификат МНП',adr:'ДОПОГ',ptacho:'Карта тахографа'};
+const MDOC_PERSON_DB={pass:['passport','pass'],dlic:['driver_license','lic'],inter:['international_passport','inter'],mnp:['mnp','mnp'],adr:['adr_cert','adr'],ptacho:['tachograph_card','tacho']};
+let mdocUp=null;
+function mdocUnit(kind,id){
+  if(kind==='t'){ const t=TRANSPORT.find(x=>x.id===id); if(!t) return null; const cat=MDOC_CATALOG[t.type]||{req:['tp'],sec:[]};
+    return {kind,id,obj:t,name:t.plate,folder:'Транспорт/'+String(t.plate).replace(/\s+/g,'').toUpperCase(),keys:[...cat.req,...(t.owner==='Аренда'?['contract']:[]),...cat.sec],state:k=>mdocTransportState(t,k)}; }
+  const p=PEOPLE.find(x=>x.id===id); if(!p) return null;
+  return {kind,id,obj:p,name:p.name,folder:'Сотрудники/'+p.name.trim(),keys:[...MDOC_CATALOG.person.req,...MDOC_CATALOG.person.sec],state:k=>mdocPersonState(p,k)};
+}
+async function mdocCall(params,body,ct){
+  const { data:{ session } } = await sbClient.auth.getSession();
+  if(!session) throw new Error('нет входа');
+  const r=await fetch(SUPABASE_URL+'/functions/v1/mm-docs?'+new URLSearchParams(params),{method:'POST',
+    headers:{'apikey':SUPABASE_ANON_KEY,'Authorization':'Bearer '+session.access_token,...(ct?{'Content-Type':ct}:{})},body});
+  if(r.status===401) throw new Error('нет доступа (файлы документов доступны только администратору ММ)');
+  return r;
+}
+function mdocFilesBlock(kind,id){
+  return `<div class="ds-block"><h4 style="display:flex;justify-content:space-between;align-items:center;">📂 Файлы документов
+    <button class="btn xs primary" onclick="mdocOpenUpload('${kind}','${id}')">📤 Загрузить</button></h4>
+    <div id="mdoc-files-${id}" style="font-size:12px;color:var(--text3);">загрузка списка…</div></div>`;
+}
+async function mdocLoadFiles(kind,id){
+  const el=()=>document.getElementById('mdoc-files-'+id);
+  const u=mdocUnit(kind,id); if(!u) return;
+  try{
+    const r=await (await mdocCall({mode:'list',path:'app:/Документы/'+u.folder})).json();
+    if(!el()) return;
+    if(!r.ok) throw new Error(r.error);
+    el().innerHTML=r.items.length?r.items.map(i=>`<div style="padding:4px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:8px;">
+      <a href="#" onclick="mdocOpenFile('${escapeHtml(u.folder+'/'+i.name).replace(/'/g,'&#39;')}');return false;" style="color:var(--accent2);text-decoration:none;">📄 ${escapeHtml(i.name)}</a>
+      <span style="white-space:nowrap;">${Math.round(i.size/1024)} КБ</span></div>`).join(''):'Файлов пока нет.';
+  }catch(e){ if(el()) el().textContent='Не удалось загрузить список: '+e.message; }
+}
+async function mdocOpenFile(rel){
+  const w=window.open('','_blank');
+  try{
+    const r=await mdocCall({mode:'get',path:'app:/Документы/'+rel});
+    if(!r.ok) throw new Error('ошибка '+r.status);
+    const blob=await r.blob();
+    const type=/\.pdf$/i.test(rel)?'application/pdf':(blob.type||'image/jpeg');
+    const url=URL.createObjectURL(new Blob([blob],{type}));
+    if(w) w.location=url; else window.open(url,'_blank');
+  }catch(e){ if(w) w.close(); alert('Не удалось открыть файл: '+e.message); }
+}
+// фото уменьшаем до 2000px (быстрее загрузка, распознаванию хватает); PDF — как есть
+async function mdocPrepFile(file){
+  if(file.type==='application/pdf'||/\.pdf$/i.test(file.name)) return {blob:file,name:file.name,ct:'application/pdf',ext:'.pdf'};
+  let img; try{ img=await createImageBitmap(file); }catch(e){ throw new Error(file.name+': формат не поддерживается — нужен JPG, PNG или PDF'); }
+  const k=Math.min(1,2000/Math.max(img.width,img.height));
+  const c=document.createElement('canvas'); c.width=Math.round(img.width*k); c.height=Math.round(img.height*k);
+  c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+  const blob=await new Promise(res=>c.toBlob(res,'image/jpeg',0.85));
+  return {blob,name:file.name.replace(/\.[^.]+$/,'')+'.jpg',ct:'image/jpeg',ext:'.jpg'};
+}
+function mdocOpenUpload(kind,id,key){
+  const u=mdocUnit(kind,id); if(!u){ alert('Карточка не найдена'); return; }
+  mdocUp={kind,id,files:[]};
+  document.getElementById('mdu-title').textContent='📤 '+u.name;
+  document.getElementById('mdu-body').innerHTML=`
+    <div class="form-row"><label>Какой документ</label><select id="mdu-key">${u.keys.map(k=>{const st=u.state(k);
+      return `<option value="${k}" ${k===key?'selected':''}>${MDOC_FILE_LABEL[k]}${st.has?(st.to&&st.to<todayStr?' — просрочен':' — есть в карточке'):' — нет'}</option>`;}).join('')}</select></div>
+    <div class="form-row"><label>Фото или PDF (можно несколько: лицевая и оборот)</label><input type="file" id="mdu-files" multiple accept="image/*,application/pdf"></div>
+    <div id="mdu-result"></div>`;
+  document.getElementById('mdu-foot').innerHTML=`<button class="btn" onclick="mdocUploadCancel()">Отмена</button>
+    <button class="btn primary" id="mdu-go" onclick="mdocUploadRead()">Загрузить и распознать</button>`;
+  document.getElementById('modal-mdoc-upload').classList.add('open');
+}
+async function mdocUploadCancel(){
+  const up=mdocUp; mdocUp=null; closeModal('modal-mdoc-upload');
+  if(up&&up.files.length&&!up.done) for(const f of up.files){ try{ await mdocCall({mode:'trash',path:f.path}); }catch(e){} }
+}
+const mdocNorm=s=>String(s||'').replace(/[^0-9A-Za-z]/g,'').toUpperCase();
+async function mdocUploadRead(){
+  const up=mdocUp; if(!up) return;
+  const input=document.getElementById('mdu-files'); const files=[...(input.files||[])];
+  if(!files.length){ alert('Выберите файл'); return; }
+  const btn=document.getElementById('mdu-go'); btn.disabled=true; btn.textContent='Читаю документ…';
+  const res=document.getElementById('mdu-result');
+  try{
+    for(const [i,f] of files.entries()){
+      res.innerHTML=`<div class="info-box">Загружаю и читаю ${i+1} из ${files.length}… (до минуты)</div>`;
+      const pf=await mdocPrepFile(f);
+      const r=await (await mdocCall({mode:'upload',name:pf.name},pf.blob,pf.ct)).json();
+      if(!r.ok) throw new Error(r.error||'ошибка загрузки');
+      up.files.push({path:r.path,ext:pf.ext,docs:r.documents||[],note:r.note||''});
+    }
+  }catch(e){ res.innerHTML=`<div class="danger-box">${escapeHtml(e.message)}</div>`; btn.disabled=false; btn.textContent='Загрузить и распознать'; return; }
+  input.disabled=true;
+  mdocShowFound();
+}
+function mdocShowFound(){
+  const up=mdocUp; const u=mdocUnit(up.kind,up.id); const key=document.getElementById('mdu-key').value;
+  document.getElementById('mdu-key').disabled=true;
+  const want=MDOC_AI_TYPE[key]||[];
+  const all=up.files.flatMap((f,fi)=>f.docs.map(d=>({...d,fi})));
+  const mine=all.filter(d=>want.includes(d.doc_type));
+  // из нескольких — тот, где госномер совпадает с карточкой
+  const plateOk=d=>(d.plates||[]).some(p=>mdocNorm(p)===mdocNorm(u.name));
+  const best=mine.find(d=>plateOk(d)&&(d.number||d.expires))||mine.find(d=>d.number||d.expires)||mine[0]||{};
+  const pick=f=>mine.map(d=>d[f]).find(Boolean)||'';
+  up.found={num:best.number||pick('number'),from:best.issued||pick('issued'),to:best.expires||pick('expires')};
+  up.found.contractType=(mine.find(d=>d.doc_type==='loan_contract')?'loan':mine.find(d=>d.doc_type==='lease_contract')?'lease':'');
+  const warn=[];
+  if(!mine.length) warn.push('На фото не найден «'+MDOC_FILE_LABEL[key]+'». Найдено: '+([...new Set(all.map(d=>d.doc_type))].join(', ')||'ничего')+'. Проверьте выбор документа.');
+  if(up.kind==='t'){ const pl=[...new Set(mine.flatMap(d=>d.plates||[]))]; if(pl.length&&!mine.some(plateOk)) warn.push('Госномер на документе: '+pl.join(', ')+' — не совпадает с '+u.name+'.'); }
+  else { const nm=[...new Set(mine.map(d=>d.person).filter(Boolean))]; if(nm.length) warn.push('ФИО на документе: '+nm.join(', ')+' — сверьте с «'+u.name+'».'); }
+  if(mine.some(d=>d.confidence==='low')) warn.push('Фото читается плохо — проверьте цифры.');
+  const notes=up.files.map(f=>f.note).filter(Boolean);
+  const cur=u.state(key); const curNum=mdocCurrentNum(u,key);
+  const noNum=key==='tech';
+  document.getElementById('mdu-result').innerHTML=`
+    ${warn.length?`<div class="danger-box" style="margin-bottom:8px;">⚠️ ${warn.map(escapeHtml).join('<br>⚠️ ')}</div>`:''}
+    <div style="font-size:12px;color:var(--text3);margin-bottom:6px;">Найдено на фото — проверьте и исправьте при необходимости. Сейчас в карточке: ${curNum?escapeHtml(curNum)+' ':''}${cur.to?'до '+fmt(cur.to):(cur.has?'есть':'нет')}</div>
+    ${noNum?'':`<div class="form-row"><label>Номер</label><input id="mdu-num" value="${escapeHtml(up.found.num)}"></div>`}
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <div class="form-row"><label>${key==='contract'?'Начало':'Выдан / с'}</label><input type="date" id="mdu-from" value="${up.found.from}"></div>
+      <div class="form-row"><label>${key==='tp'?'— (без срока)':key==='contract'?'Окончание':'Действует до'}</label><input type="date" id="mdu-to" value="${up.found.to}" ${key==='tp'?'disabled':''}></div>
+    </div>
+    ${key==='contract'&&up.found.contractType?`<div style="font-size:12px;margin-bottom:6px;">Вид договора по документу: <b>${up.found.contractType==='loan'?'ссуда (текин)':'аренда'}</b> — статус в карточке сейчас: ${u.obj.contractStatus==='free'?'ссуда':'аренда'}</div>`:''}
+    ${notes.length?`<div style="font-size:11.5px;color:var(--text3);">Заметка: ${notes.map(escapeHtml).join(' ')}</div>`:''}
+    <div style="font-size:11.5px;color:var(--text3);margin-top:6px;">Файлы (${up.files.length}) будут сохранены в папку «${escapeHtml(u.folder)}».</div>`;
+  document.getElementById('mdu-foot').innerHTML=`<button class="btn" onclick="mdocUploadCancel()">Отмена</button>
+    <button class="btn" onclick="mdocUploadSave(false)">Только сохранить файл</button>
+    <button class="btn primary" onclick="mdocUploadSave(true)">✓ Записать в карточку</button>`;
+}
+function mdocCurrentNum(u,key){
+  if(u.kind==='t'){ const d=u.obj.docs||{}; if(key==='contract') return u.obj.contractNum; if(key==='osago'){const a=(d.osago||[]).filter(o=>o&&o.num); return a.length?a[a.length-1].num:'';} return (d[key]||{}).num||(key==='tp'?u.obj.techpass:''); }
+  const m=MDOC_PERSON_DB[key]; return m?((u.obj.docs||{})[m[1]]||{}).num||'':'';
+}
+async function mdocUploadSave(writeCard){
+  const up=mdocUp; if(!up) return; const u=mdocUnit(up.kind,up.id); const key=document.getElementById('mdu-key').value;
+  const num=((document.getElementById('mdu-num')||{}).value||'').trim();
+  const from=(document.getElementById('mdu-from')||{}).value||''; const to=key==='tp'?'':((document.getElementById('mdu-to')||{}).value||'');
+  if(writeCard&&!num&&!to&&key!=='tech'){ alert('Нет ни номера, ни срока — нечего записывать. Можно «Только сохранить файл».'); return; }
+  if(writeCard&&key==='tech'&&!to){ alert('Укажите срок техосмотра'); return; }
+  const foot=document.getElementById('mdu-foot'); foot.querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{
+    if(writeCard) await mdocWriteCard(u,key,num,from,to,up.found.contractType);
+    // имя файла как при разборе «Входящих»: «Документ НОМЕР (до ДД.ММ.ГГГГ)»
+    const label=key==='contract'?(up.found.contractType==='loan'?'Договор ссуды':up.found.contractType==='lease'?'Договор аренды':'Договор'):MDOC_FILE_LABEL[key];
+    const when=key==='contract'&&from&&to?` (${fmt(from)}-${fmt(to)})`:key==='tp'&&from?` (выд. ${fmt(from)})`:to?` (до ${fmt(to)})`:'';
+    const base=(label+(num?' '+num:'')+when).replace(/[\/\\:*?"<>|]/g,'-');
+    for(const f of up.files){
+      const back=f.docs.some(d=>d.side==='back')&&!f.docs.some(d=>d.side==='front');
+      const r=await (await mdocCall({mode:'place',from:f.path,to:`app:/Документы/${u.folder}/${base}${back?' — оборот':''}${f.ext}`})).json();
+      if(!r.ok) throw new Error('файл не сохранён: '+(r.error||''));
+    }
+    up.done=true; mdocUp=null; closeModal('modal-mdoc-upload');
+    toast(writeCard?'Записано в карточку, файл сохранён':'Файл сохранён');
+    if(document.getElementById('mdoc-files-'+up.id)) mdocLoadFiles(up.kind,up.id);
+    if(document.getElementById('page-missing-docs')?.classList.contains('active')) mdocRender();
+  }catch(e){ alert('Ошибка: '+e.message); foot.querySelectorAll('button').forEach(b=>b.disabled=false); }
+}
+async function mdocWriteCard(u,key,num,from,to,contractType){
+  if(u.kind==='t'){
+    const t=u.obj; const docs=JSON.parse(JSON.stringify(t.docs||{})); const patch={};
+    if(key==='contract'){
+      patch.contract_num=num||t.contractNum||null; patch.contract_start=from||null; patch.contract_end=to||null;
+      if(contractType==='loan'&&t.contractStatus==='active'&&confirm('По документу это ССУДА (текин). Поставить в карточке статус «Ссуда — текин»?')) patch.contract_status='free';
+      if(contractType==='lease'&&t.contractStatus==='free'&&confirm('По документу это АРЕНДА. Поставить в карточке статус «Аренда»?')) patch.contract_status='active';
+    } else {
+      if(key==='tp') docs.tp={...(docs.tp||{}),num:num||(docs.tp||{}).num||'',date:from||(docs.tp||{}).date||''};
+      else if(key==='tech') docs.tech={from,to};
+      else if(key==='osago'){ const a=(Array.isArray(docs.osago)?docs.osago:[]).filter(o=>o&&mdocNorm(o.num)!==mdocNorm(num)); a.push({num,from,to,country:'UZ'}); docs.osago=a; }
+      else docs[key]={...(docs[key]||{}),num,from,to};
+      patch.docs=docs;
+    }
+    const { error } = await sbClient.from('transport').update(patch).eq('id',t.id);
+    if(error) throw new Error('карточка не сохранена: '+error.message);
+    if(patch.docs) t.docs=patch.docs;
+    if(key==='contract'){ t.contractNum=patch.contract_num||''; t.contract_start=patch.contract_start||''; t.contract_end=patch.contract_end||''; if(patch.contract_status) t.contractStatus=patch.contract_status; }
+    return;
+  }
+  const p=u.obj; const [dbType,localKey]=MDOC_PERSON_DB[key];
+  const row={doc_number:num||null,issued:from||null,expires:to||null};
+  const { data:ex, error:e1 } = await sbClient.from('person_docs').select('id').eq('person_id',p.id).eq('doc_type',dbType);
+  if(e1) throw new Error(e1.message);
+  const { error } = ex&&ex.length
+    ? await sbClient.from('person_docs').update(row).eq('id',ex[0].id)
+    : await sbClient.from('person_docs').insert({person_id:p.id,doc_type:dbType,...row});
+  if(error) throw new Error('карточка не сохранена: '+error.message);
+  p.docs=p.docs||{}; p.docs[localKey]={...(p.docs[localKey]||{}),num:num||'',from:from||'',to:to||''};
+}
 function mdocSetDoc(k){ mdocDocFilter=mdocDocFilter===k?'':k; mdocRender(); }
 function mdocRender(){
   const list=document.getElementById('mdoc-list'); if(!list) return;
@@ -12788,14 +12989,15 @@ function mdocRender(){
   rows.sort((a,b)=>(b.missReq.length+b.expReq.length)-(a.missReq.length+a.expReq.length)||a.name.localeCompare(b.name));
   const all=mdocUnits(), bad=all.filter(u=>u.missReq.length||u.expReq.length);
   document.getElementById('mdoc-sub').textContent=`Обязательных документов не хватает у ${bad.length} из ${all.length} (транспорт и водители). Нажмите строку — откроется карточка.`;
-  const chip=(k,c,t)=>`<span class="tag ${c}" style="font-size:10.5px;margin:1px 2px 1px 0;" title="${t}">${MDOC_NAMES[k]}</span>`;
+  const chip=(k,c,t)=>`<span class="tag ${c}" style="font-size:10.5px;margin:1px 2px 1px 0;cursor:pointer;" title="${t} — нажмите, чтобы загрузить" onclick="event.stopPropagation();mdocOpenUpload('${cu.kind}','${cu.id}','${k}')">${MDOC_NAMES[k]} 📤</span>`;
+  let cu=null;
   list.innerHTML=rows.length?`<div class="list-wrap"><table class="list-table" style="font-size:12.5px;">
     <thead><tr><th>Кто / что</th><th>Ответственный</th><th>Нет / просрочено</th></tr></thead>
-    <tbody>${rows.map(u=>`<tr style="cursor:pointer;" onclick="${u.kind==='t'?'openTransportDetail':'openPersonDetail'}('${u.id}')">
+    <tbody>${rows.map(u=>(cu=u,`<tr style="cursor:pointer;" onclick="${u.kind==='t'?'openTransportDetail':'openPersonDetail'}('${u.id}')">
       <td style="white-space:nowrap;"><b class="${u.kind==='t'?'mono':''}">${escapeHtml(u.name)}</b> <span style="color:var(--text3);font-size:11px;">${u.sub}</span></td>
       <td style="color:var(--text2);">${escapeHtml(u.resp||'—')}</td>
       <td>${u.missReq.map(k=>chip(k,'red','нет')).join('')}${u.expReq.map(k=>chip(k,'amber','просрочен')).join('')}${withSec?u.missSec.map(k=>chip(k,'gray','нет (второстепенный)')).join('')+u.expSec.map(k=>chip(k,'amber','просрочен (второстепенный)')).join(''):''}</td>
-    </tr>`).join('')}</tbody></table></div>
+    </tr>`)).join('')}</tbody></table></div>
     <div style="font-size:11px;color:var(--text3);margin-top:6px;"><span class="tag red" style="font-size:10px;">нет</span> <span class="tag amber" style="font-size:10px;">просрочен</span> <span class="tag gray" style="font-size:10px;">второстепенный</span></div>`
     :'<div class="section" style="padding:24px;text-align:center;color:var(--text3);">Всё на месте 👍</div>';
 }

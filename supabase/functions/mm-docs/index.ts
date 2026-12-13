@@ -1,7 +1,29 @@
 // ММ: документы на Яндекс Диске (папка приложения app:/ — та же, куда пишутся бэкапы; остальной диск
 // боту недоступен). Шаг 1 (2026-12-13): создать структуру папок и показать, где она на диске.
-// Вызов только с x-cron-secret (как остальные служебные функции; деплой с --no-verify-jwt).
+// Вызов: x-cron-secret (служебный, все режимы) ИЛИ JWT пользователя сайта — только администратор компании ММ
+// (account_type='admin'); ему доступны list/get/upload/place/trash и только внутри Транспорт/Сотрудники/Входящие/Сайт.
+// Деплой с --no-verify-jwt (JWT проверяется здесь).
 import Anthropic from 'npm:@anthropic-ai/sdk';
+import { createClient } from 'npm:@supabase/supabase-js@2';
+
+const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
+const supabaseAdmin = createClient(SUPABASE_URL, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
+const cors = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-cron-secret',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+// Пользователь сайта: только администратор компании ММ (компания с account_type='admin').
+async function siteUserAllowed(req: Request): Promise<boolean> {
+  const jwt = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!jwt) return false;
+  const { data, error } = await supabaseAdmin.auth.getUser(jwt);
+  if (error || !data.user) return false;
+  const { data: prof } = await supabaseAdmin.from('profiles').select('role, company_id, active').eq('id', data.user.id).single();
+  if (!prof || prof.role !== 'company_admin' || prof.active === false) return false;
+  const { data: co } = await supabaseAdmin.from('companies').select('account_type').eq('id', prof.company_id).single();
+  return co?.account_type === 'admin';
+}
 
 const YANDEX_DISK_TOKEN = Deno.env.get('YANDEX_DISK_TOKEN')!;
 const anthropic = new Anthropic({ apiKey: Deno.env.get('AK_ANTHROPIC_API_KEY') });
@@ -70,6 +92,16 @@ async function mkdir(path: string): Promise<string> {
   if (r.status === 409) return 'уже есть';
   throw new Error(`mkdir ${path}: ${r.status} ${await r.text()}`);
 }
+const SITE_INBOX = DOCS_ROOT + '/Входящие/Сайт';
+const siteZone = (p: string) => [DOCS_ROOT + '/Транспорт/', DOCS_ROOT + '/Сотрудники/', SITE_INBOX + '/'].some(z => p.startsWith(z)) && !p.includes('..');
+async function readPath(p: string) {
+  const r = await ya(`/download?path=${encodeURIComponent(p)}`);
+  if (!r.ok) throw new Error(`download ${p}: ${r.status} ${await r.text()}`);
+  const f = await fetch((await r.json()).href);
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  if (bytes.length > 20_000_000) return { documents: [], note: 'файл больше 20 МБ' };
+  return await readDoc(bytes, p.split('/').pop() || '', f.headers.get('content-type') || '');
+}
 async function list(path: string) {
   const r = await ya(`?path=${encodeURIComponent(path)}&limit=1000&fields=path,_embedded.items.name,_embedded.items.type,_embedded.items.size,_embedded.items.path`);
   if (!r.ok) throw new Error(`list ${path}: ${r.status} ${await r.text()}`);
@@ -77,10 +109,70 @@ async function list(path: string) {
 }
 
 Deno.serve(async (req) => {
-  if (!CRON_SECRET || req.headers.get('x-cron-secret') !== CRON_SECRET) return new Response('Unauthorized', { status: 401 });
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   const url = new URL(req.url);
   const mode = url.searchParams.get('mode') || 'init';
+  const service = !!CRON_SECRET && req.headers.get('x-cron-secret') === CRON_SECRET;
+  const J = (b: unknown, status = 200) => Response.json(b, { status, headers: cors });
   try {
+    if (!service) {
+      if (!(await siteUserAllowed(req))) return new Response('Unauthorized', { status: 401, headers: cors });
+      // сайт: только безопасные режимы и только в своих папках
+      if (mode === 'upload') {
+        // файл в «Входящие/Сайт» → распознать → вернуть путь и что найдено (в карточку пишет сайт после подтверждения)
+        const name = (url.searchParams.get('name') || 'file').replace(/[\/\\:*?"<>|]/g, '-').slice(-80);
+        const bytes = new Uint8Array(await req.arrayBuffer());
+        if (!bytes.length || bytes.length > 20_000_000) return J({ ok: false, error: 'файл пустой или больше 20 МБ' }, 400);
+        await mkdir(DOCS_ROOT + '/Входящие'); await mkdir(SITE_INBOX);
+        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+        const path = `${SITE_INBOX}/${stamp}-${crypto.randomUUID().slice(0, 6)}-${name}`;
+        const u = await ya(`/upload?path=${encodeURIComponent(path)}&overwrite=false`);
+        if (!u.ok) throw new Error(`upload link: ${u.status} ${await u.text()}`);
+        const put = await fetch((await u.json()).href, { method: 'PUT', body: bytes });
+        if (put.status !== 201 && put.status !== 202) throw new Error(`upload: ${put.status}`);
+        const info = url.searchParams.get('read') === '0' ? { documents: [] } : await readDoc(bytes, name, req.headers.get('content-type') || '');
+        return J({ ok: true, path, ...info });
+      }
+      if (mode === 'place') {
+        // разложить загруженный файл из «Входящие/Сайт» в папку карточки (без перезаписи: занято → «(2)», «(3)»…)
+        const from = url.searchParams.get('from') || '', to = url.searchParams.get('to') || '';
+        if (!from.startsWith(SITE_INBOX + '/') || from.includes('..')) return J({ ok: false, error: 'только из Входящие/Сайт' }, 400);
+        if (!siteZone(to) || to.startsWith(SITE_INBOX)) return J({ ok: false, error: 'только в Транспорт/Сотрудники' }, 400);
+        const parts = to.slice(DOCS_ROOT.length + 1).split('/').slice(0, -1);
+        let acc = DOCS_ROOT; for (const p of parts) { acc += '/' + p; await mkdir(acc); }
+        const dot = to.lastIndexOf('.'), base = dot > to.lastIndexOf('/') ? to.slice(0, dot) : to, ext = dot > to.lastIndexOf('/') ? to.slice(dot) : '';
+        for (let n = 1; n <= 20; n++) {
+          const cand = n === 1 ? to : `${base} (${n})${ext}`;
+          const r = await ya(`/move?from=${encodeURIComponent(from)}&path=${encodeURIComponent(cand)}&overwrite=false`, { method: 'POST' });
+          if (r.status === 201 || r.status === 202) return J({ ok: true, to: cand });
+          if (r.status !== 409) throw new Error(`move: ${r.status} ${await r.text()}`);
+        }
+        return J({ ok: false, error: 'слишком много файлов с таким именем' }, 409);
+      }
+      if (mode === 'trash') {
+        // отмена загрузки — только свои файлы из «Входящие/Сайт» (в корзину Яндекса, не навсегда)
+        const p = url.searchParams.get('path') || '';
+        if (!p.startsWith(SITE_INBOX + '/') || p.includes('..')) return J({ ok: false, error: 'только из Входящие/Сайт' }, 400);
+        const r = await ya(`?path=${encodeURIComponent(p)}&permanently=false`, { method: 'DELETE' });
+        if (r.status !== 204 && r.status !== 202 && r.status !== 404) throw new Error(`trash: ${r.status}`);
+        return J({ ok: true });
+      }
+      if (mode === 'list' || mode === 'get') {
+        const p = url.searchParams.get('path') || '';
+        if (!siteZone(p + '/') && !siteZone(p)) return J({ ok: false, error: 'нет доступа к этой папке' }, 400);
+        if (mode === 'list') {
+          const r = await ya(`?path=${encodeURIComponent(p)}&limit=200&sort=name&fields=_embedded.items.name,_embedded.items.type,_embedded.items.size,_embedded.items.modified`);
+          if (r.status === 404) return J({ ok: true, items: [] });
+          if (!r.ok) throw new Error(`list: ${r.status}`);
+          return J({ ok: true, items: ((await r.json())._embedded?.items || []).filter((i: any) => i.type === 'file') });
+        }
+        const r = await ya(`/download?path=${encodeURIComponent(p)}`);
+        if (!r.ok) throw new Error(`download: ${r.status}`);
+        const f = await fetch((await r.json()).href);
+        return new Response(f.body, { headers: { ...cors, 'content-type': f.headers.get('content-type') || 'application/octet-stream' } });
+      }
+      return J({ ok: false, error: 'режим недоступен' }, 400);
+    }
     if (mode === 'init') {
       const res: Record<string, string> = {};
       for (const f of FOLDERS) res[DOCS_ROOT + f] = await mkdir(DOCS_ROOT + f);
@@ -107,13 +199,7 @@ Deno.serve(async (req) => {
       // распознать документ из папки документов (для разбора «Входящих» и для бота)
       const p = url.searchParams.get('path') || '';
       if (!p.startsWith(DOCS_ROOT + '/')) return Response.json({ ok: false, error: 'только внутри папки документов' }, { status: 400 });
-      const r = await ya(`/download?path=${encodeURIComponent(p)}`);
-      if (!r.ok) throw new Error(`download ${p}: ${r.status} ${await r.text()}`);
-      const f = await fetch((await r.json()).href);
-      const bytes = new Uint8Array(await f.arrayBuffer());
-      if (bytes.length > 20_000_000) return Response.json({ ok: false, error: 'файл больше 20 МБ' });
-      const info = await readDoc(bytes, p.split('/').pop() || '', f.headers.get('content-type') || '');
-      return Response.json({ ok: true, path: p, ...info });
+      return Response.json({ ok: true, path: p, ...(await readPath(p)) });
     }
     if (mode === 'get') {
       // скачать файл (для разбора документов) — только внутри папки документов
@@ -128,6 +214,6 @@ Deno.serve(async (req) => {
     }
     return Response.json({ ok: false, error: 'неизвестный режим' }, { status: 400 });
   } catch (e) {
-    return Response.json({ ok: false, error: String((e as Error).message || e) }, { status: 500 });
+    return Response.json({ ok: false, error: String((e as Error).message || e) }, { status: 500, headers: cors });
   }
 });
