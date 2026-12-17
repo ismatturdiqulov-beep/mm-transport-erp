@@ -27,7 +27,9 @@ async function siteUserAllowed(req: Request): Promise<boolean> {
 
 const YANDEX_DISK_TOKEN = Deno.env.get('YANDEX_DISK_TOKEN')!;
 const anthropic = new Anthropic({ apiKey: Deno.env.get('AK_ANTHROPIC_API_KEY') });
-const MODEL = 'claude-opus-5-5';
+// чтение документов — Sonnet (2026-12-17, решение Исмата: дешевле Opus, для номеров и сроков хватает)
+const MODEL = 'claude-sonnet-5-5';
+const READ_MODELS = ['claude-sonnet-5-5', 'claude-opus-5-5']; // сравнение качества: service-режим read&model=…
 
 // Распознавание документа (фото/скан/pdf). Один файл может содержать несколько документов
 // (техпаспорт тягача + прицепа, паспорт + права…) — возвращаем список.
@@ -62,20 +64,25 @@ const READ_SCHEMA = {
   required: ['documents'],
 };
 function b64(bytes: Uint8Array) { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(s); }
-async function readDoc(bytes: Uint8Array, name: string, mime: string) {
+async function readDoc(bytes: Uint8Array, name: string, mime: string, model = MODEL) {
   const isPdf = mime === 'application/pdf' || /\.pdf$/i.test(name);
   const block = isPdf
     ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64(bytes) } }
     : { type: 'image', source: { type: 'base64', media_type: /\.png$/i.test(name) ? 'image/png' : 'image/jpeg', data: b64(bytes) } };
   const resp: any = await (anthropic.messages.create as any)({
-    model: MODEL, max_tokens: 4000,
+    model, max_tokens: 4000,
     tool_choice: { type: 'auto' },
     tools: [{ name: 'document_info', description: 'Сведения о документах на изображении.', input_schema: READ_SCHEMA }],
-    system: 'Ты читаешь документы транспортной компании в Узбекистане (транспорт и водители). Определи каждый документ на изображении и перепиши поля точно как написано, ничего не придумывай. Даты — YYYY-MM-DD. Если поле не видно — не заполняй. Ответ — только вызов инструмента document_info.',
+    system: 'Ты читаешь документы транспортной компании в Узбекистане (транспорт и водители). Определи каждый документ на изображении и перепиши поля точно как написано, ничего не придумывай. Даты — YYYY-MM-DD. Если поле не видно — не заполняй. Лицевая и оборотная сторона ОДНОГО документа на одном изображении — это один документ (side: both), не два. Ответ — только вызов инструмента document_info.',
     messages: [{ role: 'user', content: [block, { type: 'text', text: `Файл: ${name}. Вызови document_info.` }] }],
   }, { timeout: 120000, maxRetries: 1 });
   const call = (resp.content || []).find((b: any) => b.type === 'tool_use');
-  return call?.input || { documents: [], note: 'нет ответа' };
+  const out = call?.input || { documents: [], note: 'нет ответа' };
+  // страховка: «пустой» дубль того же типа (оборот без номера, лица и номеров ТС) — выбрасываем
+  const docs = Array.isArray(out.documents) ? out.documents : [];
+  const empty = (d: any) => !d.number && !d.person && !d.pinfl && !d.vin && !(d.plates || []).length;
+  out.documents = docs.filter((d: any) => !(empty(d) && docs.some((x: any) => x !== d && x.doc_type === d.doc_type && !empty(x))));
+  return out;
 }
 const CRON_SECRET = Deno.env.get('CRON_SECRET');
 const API = 'https://cloud-api.yandex.net/v1/disk/resources';
@@ -155,13 +162,13 @@ async function adminCompanyId() {
   return data!.id as string;
 }
 const REQ_SELECT = 'id, kontragent_id, doc_key, status, asked_at, reminders, last_reminded_at, owner_notified_at, transport:transport_id(plate, type), person:person_id(name), kontragent:kontragent_id(name)';
-async function readPath(p: string) {
+async function readPath(p: string, model = MODEL) {
   const r = await ya(`/download?path=${encodeURIComponent(p)}`);
   if (!r.ok) throw new Error(`download ${p}: ${r.status} ${await r.text()}`);
   const f = await fetch((await r.json()).href);
   const bytes = new Uint8Array(await f.arrayBuffer());
   if (bytes.length > 20_000_000) return { documents: [], note: 'файл больше 20 МБ' };
-  return await readDoc(bytes, p.split('/').pop() || '', f.headers.get('content-type') || '');
+  return await readDoc(bytes, p.split('/').pop() || '', f.headers.get('content-type') || '', model);
 }
 async function list(path: string) {
   const r = await ya(`?path=${encodeURIComponent(path)}&limit=1000&fields=path,_embedded.items.name,_embedded.items.type,_embedded.items.size,_embedded.items.path`);
@@ -352,7 +359,9 @@ Deno.serve(async (req) => {
       // распознать документ из папки документов (для разбора «Входящих» и для бота)
       const p = url.searchParams.get('path') || '';
       if (!p.startsWith(DOCS_ROOT + '/')) return Response.json({ ok: false, error: 'только внутри папки документов' }, { status: 400 });
-      return Response.json({ ok: true, path: p, ...(await readPath(p)) });
+      const m = url.searchParams.get('model') || MODEL;
+      if (!READ_MODELS.includes(m)) return Response.json({ ok: false, error: 'model' }, { status: 400 });
+      return Response.json({ ok: true, path: p, model: m, ...(await readPath(p, m)) });
     }
     if (mode === 'get') {
       // скачать файл (для разбора документов) — только внутри папки документов
