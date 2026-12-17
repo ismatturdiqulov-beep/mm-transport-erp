@@ -2334,7 +2334,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14
 </div>
 
 <!-- ЗАГРУЗКА ДОКУМЕНТА (Яндекс Диск + распознавание) -->
-<div class="overlay" id="modal-mdoc-upload">
+<div class="overlay" id="modal-mdoc-upload" style="z-index:1100;">
   <div class="modal" style="max-width:560px;">
     <div class="modal-head"><h3 id="mdu-title">📤 Загрузить документ</h3><span class="modal-close" onclick="mdocUploadCancel()">×</span></div>
     <div class="modal-body" id="mdu-body"></div>
@@ -12839,7 +12839,8 @@ function mdocNeedRows(){
       <span style="min-width:150px;${off?'color:var(--text3);':''}">${MDOC_FILE_LABEL[k]}${sec?' <span style="color:var(--text3);font-size:11px;">(втор.)</span>':''}</span>
       ${off?`<input type="text" placeholder="причина (необязательно)" value="${escapeHtml(d.na[k].note||'')}" oninput="mdocNeedDraft.na['${k}'].note=this.value;mdocNeedDirty()" style="flex:1;font-size:12px;padding:3px 6px;">
         <span style="color:var(--text3);font-size:11px;white-space:nowrap;">${saved[k]?'не предусм. с '+fmt(saved[k].since):'не предусмотрено'}</span>`
-      :`<span style="flex:1;font-size:11.5px;color:${st.has?(st.to&&st.to<todayStr?'var(--amber)':'var(--green)'):'var(--red)'};">${st.has?(st.to&&st.to<todayStr?'просрочен':'есть'):'нет'}</span>`}
+      :`<span style="flex:1;font-size:11.5px;color:${st.has?(st.to&&st.to<todayStr?'var(--amber)':'var(--green)'):'var(--red)'};">${st.has?(st.to&&st.to<todayStr?'просрочен':'есть')+(st.to?' · до '+fmt(st.to):''):'нет'}</span>`}
+      ${off?'':`<button class="btn xs" title="загрузить ${MDOC_FILE_LABEL[k]}: ИИ прочитает номер и сроки и проверит, что документ этой машины / водителя" onclick="mdocOpenUpload('${d.kind}','${d.id}','${k}')">📤 Загрузить</button>`}
     </div>`; };
   const dirty=JSON.stringify(d.na)!==JSON.stringify(saved);
   return keys.req.map(k=>row(k,false)).join('')+keys.sec.map(k=>row(k,true)).join('')
@@ -13054,6 +13055,7 @@ async function mdocUploadSave(writeCard){
     up.done=true; mdocUp=null; closeModal('modal-mdoc-upload');
     toast(writeCard?'Записано в карточку, файл сохранён':'Файл сохранён');
     if(document.getElementById('mdoc-files-'+up.id)) mdocLoadFiles(up.kind,up.id);
+    if(mdocNeedDraft&&mdocNeedDraft.id===up.id) mdocNeedRedraw();
     if(document.getElementById('page-missing-docs')?.classList.contains('active')) mdocRender();
   }catch(e){ alert('Ошибка: '+e.message); foot.querySelectorAll('button').forEach(b=>b.disabled=false); }
 }
