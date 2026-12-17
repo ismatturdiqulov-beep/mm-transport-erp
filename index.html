@@ -7417,6 +7417,7 @@ function openPersonDetail(id){
   mdocLoadFiles('p',p.id);
   document.getElementById('person-detail-foot').innerHTML=`
     <button class="btn" onclick="closeModal('modal-person-detail')">Закрыть</button>
+    <button class="btn" title="данные водителя и документов — для клиента (печать или PDF)" onclick="mdocPrintCard('p','${p.id}')">🖨 Для клиента</button>
     <button class="btn ${p.active?'danger':'green-btn'}" onclick="togglePersonActive('${p.id}')">${p.active?'Деактивировать':'Активировать'}</button>
     <button class="btn primary" onclick="closeModal('modal-person-detail');openEditPerson('${p.id}')">✏️ Редактировать</button>`;
   document.getElementById('modal-person-detail').classList.add('open');
@@ -7491,6 +7492,7 @@ function openTransportDetail(id){
   const maintSt = getTransportMaintStatus(t.id);
   document.getElementById('transport-detail-foot').innerHTML=`
     <button class="btn" onclick="closeModal('modal-transport-detail')">Закрыть</button>
+    <button class="btn" title="данные машины и документов — для клиента (печать или PDF)" onclick="mdocPrintCard('t','${t.id}')">🖨 Для клиента</button>
     <button class="btn" onclick="closeModal('modal-transport-detail');openUpdateMileage('${t.id}')">📏 Пробег: ${mileage>0?fmtN(mileage)+' км':'—'}</button>
     <button class="btn" onclick="closeModal('modal-transport-detail');openNewMaintForTransport('${t.id}');showPage('maintenance')">🔧 + ТО</button>
     <button class="btn" onclick="closeModal('modal-transport-detail');showPage('maintenance');filterMaintByTransport('${t.id}')">История ТО →</button>
@@ -12872,6 +12874,51 @@ async function mdocNeedSave(){
   d.na=JSON.parse(JSON.stringify(na)); d.focus=''; mdocNeedRedraw();
   toast('Сохранено');
   if(document.getElementById('page-missing-docs')?.classList.contains('active')) mdocRender();
+}
+// «🖨 Для клиента»: только данные карточки и документов (без сканов, без внутренних данных — собственность, договор, цены)
+function mdocPrintCard(kind,id){
+  const e=v=>escapeHtml(String(v||'')), dt=v=>v?fmt(v):'';
+  const fld=(l,v)=>v?`<tr><th>${l}</th><td>${e(v)}</td></tr>`:'';
+  const docRow=(name,num,from,to,extra)=>(num||from||to)?`<tr><td>${name}${extra?' <span class="x">'+e(extra)+'</span>':''}</td><td>${e(num)}</td><td>${dt(from)}</td><td>${dt(to)}</td></tr>`:'';
+  let title, info='', docs='';
+  if(kind==='t'){
+    const t=TRANSPORT.find(x=>x.id===id); if(!t) return; const d=t.docs||{}, na=t.docsNa||{};
+    title=`Транспортное средство ${t.plate}`;
+    info=fld('Гос. номер',t.plate)+fld('Тип',t.type)+fld('Марка',t.brand)+fld('Модель',t.model)+fld('Год выпуска',t.year)+fld('VIN',t.vin)
+      +fld('Цвет',d.color)+fld('Номер двигателя',d.eng?.num)+fld('Мощность двигателя',d.eng?.hp?d.eng.hp+' л.с.':'')
+      +fld('Масса без нагрузки',d.weight?.net?d.weight.net+' кг':'')+fld('Разрешённая макс. масса',d.weight?.gross?d.weight.gross+' кг':'')+fld('Топливо',d.fuel);
+    const ok=k=>!na[k];
+    docs=(ok('tp')?docRow('Техпаспорт',d.tp?.num,d.tp?.date,'',d.tp?.org):'')
+      +(ok('lic')?docRow('Лицензионная карточка',d.lic?.num,d.lic?.from,d.lic?.to):'')
+      +(ok('svid')?docRow('Свидетельство о допущении (TIR)',d.svid?.num,d.svid?.from,d.svid?.to):'')
+      +(ok('tech')?docRow('Техосмотр',d.tech?.num,d.tech?.from,d.tech?.to):'')
+      +(ok('osago')?(Array.isArray(d.osago)?d.osago:[]).map(o=>docRow('ОСАГО',o.num,o.from,o.to,o.country&&o.country!=='UZ'?o.country:'')).join(''):'')
+      +(ok('tacho')?docRow('Тахограф (калибровка)',d.tacho?.num,d.tacho?.from,d.tacho?.to):'')
+      +(ok('dopog')?docRow('ДОПОГ (ТС)',d.dopog?.num,d.dopog?.from,d.dopog?.to):'');
+  } else {
+    const p=PEOPLE.find(x=>x.id===id); if(!p) return; const d=p.docs||{}, na=p.docsNa||{};
+    title=`Водитель ${p.name}`;
+    info=fld('ФИО',p.name)+fld('Дата рождения',dt(p.birth))+fld('Телефон',p.phone);
+    const row=(k,key,name)=>na[k]?'':docRow(name,d[key]?.num,d[key]?.from,d[key]?.to);
+    docs=row('pass','pass','Паспорт')+row('inter','inter','Загранпаспорт')+row('dlic','lic','Водительское удостоверение')
+      +row('mnp','mnp','Сертификат МНП')+row('adr','adr','Свидетельство ДОПОГ')+row('ptacho','tacho','Карта тахографа');
+    if(!d.pass?.num&&p.passport) docs=docRow('Паспорт',p.passport,'','')+docs;
+  }
+  const html=`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${e(title)}</title><style>
+    body{font-family:Arial,sans-serif;margin:18mm 15mm;font-size:11pt;color:#000}
+    h2{font-size:15pt;margin:0 0 2px} .meta{color:#555;font-size:10pt;margin-bottom:16px}
+    h3{font-size:12pt;margin:18px 0 6px} table{width:100%;border-collapse:collapse}
+    th,td{border:1px solid #999;padding:5px 8px;text-align:left;font-size:10.5pt;vertical-align:top}
+    .info th{width:38%;background:#f3f3f3;font-weight:normal;color:#333} .docs thead th{background:#f3f3f3}
+    .x{color:#666;font-size:9.5pt} .bar{margin-bottom:14px} .bar button{font-size:11pt;padding:6px 14px;cursor:pointer}
+    @media print{.bar{display:none}}</style></head><body>
+    <div class="bar"><button onclick="window.print()">🖨 Печать / Сохранить в PDF</button></div>
+    <h2>${e(title)}</h2><div class="meta">${e(COMPANY.name||'ММ Транспорт')} · по состоянию на ${fmt(todayStr)}</div>
+    <h3>Данные</h3><table class="info">${info||'<tr><td>—</td></tr>'}</table>
+    <h3>Документы</h3>${docs?`<table class="docs"><thead><tr><th>Документ</th><th>Номер</th><th>Выдан</th><th>Действует до</th></tr></thead><tbody>${docs}</tbody></table>`:'<div>Документы не внесены.</div>'}
+    </body></html>`;
+  const w=window.open('','_blank'); if(!w){ alert('Браузер заблокировал новое окно — разрешите всплывающие окна для сайта'); return; }
+  w.document.write(html); w.document.close();
 }
 // из окна загрузки: «🚫 Не предусмотрено» → карточка, этот документ уже выключен, остаётся «Сохранить»
 async function mdocNaFromUpload(){
