@@ -261,7 +261,7 @@ Deno.serve(async (req) => {
       const dry = url.searchParams.get('dry') === '1';
       const co = await adminCompanyId();
       const today = new Date().toISOString().slice(0, 10);
-      const { data: ts } = await supabaseAdmin.from('transport').select('id, plate, type, docs, active, contract_status, resp_kontragent_id, owner, techpass, contract_num').eq('company_id', co);
+      const { data: ts } = await supabaseAdmin.from('transport').select('id, plate, type, docs, active, contract_status, resp_kontragent_id, owner, techpass, contract_num, docs_na').eq('company_id', co);
       const { data: open } = await supabaseAdmin.from('mm_doc_requests').select('transport_id, doc_key, status').eq('company_id', co).in('status', ['requested', 'received', 'declined']);
       const has = (t: any, k: string) => {
         const d = t.docs || {};
@@ -276,7 +276,7 @@ Deno.serve(async (req) => {
         if (types.length && !types.includes(t.type)) continue;
         if (exclude.has(t.resp_kontragent_id) || (only && t.resp_kontragent_id !== only)) continue;
         for (const k of docsFor(t)) {
-          if (has(t, k)) continue;
+          if (has(t, k) || (t.docs_na || {})[k]) continue; // «не предусмотрено» в карточке — не просим
           if ((open || []).some((o: any) => o.transport_id === t.id && o.doc_key === k)) continue;
           want.push({ company_id: co, kontragent_id: t.resp_kontragent_id, transport_id: t.id, doc_key: k, plate: t.plate, type: t.type });
         }
