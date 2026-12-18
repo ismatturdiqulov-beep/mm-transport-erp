@@ -50,7 +50,7 @@ const READ_SCHEMA = {
           vin: { type: 'string' },
           person: { type: 'string', description: 'ФИО человека, к которому относится документ (как написано)' },
           pinfl: { type: 'string' },
-          number: { type: 'string', description: 'серия и номер документа' },
+          number: { type: 'string', description: 'серия и номер документа; для нотариальных договоров (аренда, ссуда, доверенность) — РЕЕСТРОВЫЙ номер нотариальной записи ПОЛНОСТЬЮ: печатная часть + последние цифры, дописанные ручкой (их часто дописывают от руки — обязательно включи; если рукописные цифры не разобрать — допиши «?» и укажи в note), а номер бланка (ASh … TN/SV) — в details.бланк' },
           issued: { type: 'string', description: 'дата выдачи/начала, YYYY-MM-DD' },
           expires: { type: 'string', description: 'срок действия до, YYYY-MM-DD' },
           details: { type: 'object', description: 'прочие важные поля: марка, модель, год, двигатель, мощность, цвет, владелец, масса полная/без нагрузки, стороны договора, категории прав и т.п.' },
@@ -176,6 +176,37 @@ async function list(path: string) {
   return await r.json();
 }
 
+// плоский список файлов карточек: [{folder:'Транспорт/75M775JA', name}] — сначала одним запросом Яндекса
+// (/resources/files), если не вышло — обходом папок
+async function docsInventory() {
+  const out: { folder: string; name: string }[] = [];
+  const re = /\/Документы\/((?:Транспорт|Сотрудники)\/[^/]+)\/([^/]+)$/;
+  try {
+    for (let offset = 0; offset < 50000; offset += 1000) {
+      const r = await ya(`/files?limit=1000&offset=${offset}&fields=items.path,items.name`);
+      if (!r.ok) throw new Error(`files: ${r.status}`);
+      const items = (await r.json()).items || [];
+      for (const i of items) { const m = String(i.path || '').match(re); if (m) out.push({ folder: m[1], name: m[2] }); }
+      if (items.length < 1000) break;
+    }
+    if (out.length) return out;
+  } catch (_) { out.length = 0; }
+  for (const top of ['Транспорт', 'Сотрудники']) {
+    const r = await ya(`?path=${encodeURIComponent(DOCS_ROOT + '/' + top)}&limit=1000&fields=_embedded.items.name,_embedded.items.type`);
+    if (r.status === 404) continue;
+    if (!r.ok) throw new Error(`list ${top}: ${r.status}`);
+    const dirs = ((await r.json())._embedded?.items || []).filter((i: any) => i.type === 'dir').map((i: any) => i.name);
+    for (let k = 0; k < dirs.length; k += 8) {
+      await Promise.all(dirs.slice(k, k + 8).map(async (d: string) => {
+        const s = await ya(`?path=${encodeURIComponent(DOCS_ROOT + '/' + top + '/' + d)}&limit=1000&fields=_embedded.items.name,_embedded.items.type`);
+        if (!s.ok) return;
+        for (const i of ((await s.json())._embedded?.items || [])) if (i.type === 'file') out.push({ folder: top + '/' + d, name: i.name });
+      }));
+    }
+  }
+  return out;
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   const url = new URL(req.url);
@@ -219,6 +250,11 @@ Deno.serve(async (req) => {
         const r = await ya(`?path=${encodeURIComponent(p)}&permanently=false`, { method: 'DELETE' });
         if (r.status !== 204 && r.status !== 202 && r.status !== 404) throw new Error(`trash: ${r.status}`);
         return J({ ok: true });
+      }
+      if (mode === 'inventory') {
+        // только ИМЕНА файлов из Транспорт/ и Сотрудники/ (содержимое не читается, ИИ не вызывается) —
+        // страница «Недостающие документы» по ним понимает, у какого документа есть скан
+        return J({ ok: true, files: await docsInventory() });
       }
       if (mode === 'list' || mode === 'get') {
         const p = url.searchParams.get('path') || '';
