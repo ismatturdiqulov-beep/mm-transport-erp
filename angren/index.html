@@ -193,7 +193,7 @@ const S = {
   reqCalcBy: new Map(), tripCalcBy: new Map(), carrierCalcBy: new Map(), movements: [], losses: [], expenses: [], expenseLinks: [], balances: [],
   reversedIds: new Set(),
   page: 'overview', showArchived: false, search: { carriers: '', vehicles: '', requests: '' }, auditTable: '',
-  reqFilter: 'active', tripFilter: 'all', tripKind: '', mvWallet: '',
+  reqFilter: 'active', tripFilter: 'all', tripKind: '', mvWallet: '', mvType: '', mvHideRev: false,
 };
 const canEdit = () => S.me && S.me.role === 'owner';
 
@@ -1525,10 +1525,29 @@ function mvNoteHtml(note) {
   });
   return `<div class="muted">${out.join(' · ')}</div>`;
 }
+// Тип операции для фильтра и таблицы: «перевод» (kind transfer) делим по смыслу — через контрагента, бронь, получено по брони, обмен
+const MV_TYPE_LBL = { ...MV_KIND, via_counterparty: 'Наличные через контрагента', hold: 'Бронь (ждём наличные)', hold_receive: 'Получено по брони',
+  exchange: 'Обмен валюты', transfer: 'Перевод между кошельками' };
+const MV_TYPE_ORDER = ['factory_income', 'carrier_payment', 'cash_withdrawal', 'via_counterparty', 'hold', 'hold_receive', 'exchange', 'transfer', 'handover',
+  'oformlenie_payment', 'expense', 'partner_withdrawal', 'help_return', 'partner_deposit', 'income_other', 'reversal'];
+function mvType(m) {
+  if (m.kind !== 'transfer') return m.kind;
+  const wf = walletById(m.from_wallet), wt = walletById(m.to_wallet);
+  if (wt && wt.kind === 'hold') return 'hold';
+  if (wf && wf.kind === 'hold') return 'hold_receive';
+  if (wf && wf.kind === 'bank') return 'via_counterparty';
+  if (wf && wt && wf.currency !== wt.currency) return 'exchange';
+  return 'transfer';
+}
 RENDER.money = () => {
   const w = S.mvWallet;
   const withLoss = new Set(S.losses.map((l) => l.movement_id));
-  const rows = S.movements.filter((m) => (!w || m.from_wallet === w || m.to_wallet === w) && (!S.mvLossOnly || withLoss.has(m.id)))
+  const isOff = (m) => m.kind === 'reversal' || S.reversedIds.has(m.id);
+  // список типов — по движениям с учётом остальных фильтров (кошелёк, потери, отменённые), с количеством
+  const base = S.movements.filter((m) => (!w || m.from_wallet === w || m.to_wallet === w) && (!S.mvLossOnly || withLoss.has(m.id)) && (!S.mvHideRev || !isOff(m)));
+  const typeCnt = {}; base.forEach((m) => { const t = mvType(m); typeCnt[t] = (typeCnt[t] || 0) + 1; });
+  const types = MV_TYPE_ORDER.filter((t) => typeCnt[t] || t === S.mvType);
+  const rows = base.filter((m) => !S.mvType || mvType(m) === S.mvType)
     .sort((a, b) => a.op_date < b.op_date ? 1 : a.op_date > b.op_date ? -1 : (a.created_at < b.created_at ? 1 : -1));
   const lossesOf = (id) => S.losses.filter((l) => l.movement_id === id);
   const body = rows.map((m) => {
@@ -1537,7 +1556,7 @@ RENDER.money = () => {
     const wf = walletById(m.from_wallet), wt = walletById(m.to_wallet);
     return `<tr class="${rev || m.kind === 'reversal' ? 'off' : ''}">
       <td style="white-space:nowrap;">${fmtDate(m.op_date)}</td>
-      <td>${esc(MV_KIND[m.kind])}${m.status === 'in_transit' && !rev ? ' <span class="tag amber">в пути</span>' : ''}${holdIsRes(m) && !rev ? (holdRest(m) > 0 ? ` <span class="tag amber">бронь · ждём ${fmtMoney(holdRest(m), 'UZS')}</span>` : ' <span class="tag">бронь закрыта</span>') : ''}${rev ? ' <span class="tag red">отменена</span>' : ''}
+      <td>${esc(MV_TYPE_LBL[mvType(m)] || MV_KIND[m.kind])}${m.status === 'in_transit' && !rev ? ' <span class="tag amber">в пути</span>' : ''}${holdIsRes(m) && !rev ? (holdRest(m) > 0 ? ` <span class="tag amber">бронь · ждём ${fmtMoney(holdRest(m), 'UZS')}</span>` : ' <span class="tag">бронь закрыта</span>') : ''}${rev ? ' <span class="tag red">отменена</span>' : ''}
         <div class="muted">${wf ? esc(wf.name) : 'извне'} → ${wt ? esc(wt.name) : 'наружу'}</div></td>
       <td>${mvWhere(m)}${mvNoteHtml(m.note)}</td>
       <td class="num">${m.amount_out_minor ? fmtMoney(m.amount_out_minor, m.cur_out) : ''}</td>
@@ -1551,8 +1570,11 @@ RENDER.money = () => {
   ${walletCards()}
   <div class="toolbar" style="margin-top:14px;">
     <select style="max-width:240px;" onchange="S.mvWallet=this.value;render()"><option value="">Все кошельки</option>${S.wallets.map((x) => `<option value="${x.id}"${w === x.id ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+    <select style="max-width:260px;" onchange="S.mvType=this.value;render()"><option value="">Все операции</option>${types.map((t) => `<option value="${t}"${S.mvType === t ? ' selected' : ''}>${esc(MV_TYPE_LBL[t])} (${typeCnt[t] || 0})</option>`).join('')}</select>
     <label style="font-size:12.5px;display:flex;gap:6px;align-items:center;"><input type="checkbox" ${S.mvLossOnly ? 'checked' : ''} onchange="S.mvLossOnly=this.checked;render()"> только с потерями</label>
+    <label style="font-size:12.5px;display:flex;gap:6px;align-items:center;" title="не показывать отменённые операции и их встречные записи «Отмена записи»"><input type="checkbox" ${S.mvHideRev ? 'checked' : ''} onchange="S.mvHideRev=this.checked;render()"> скрыть отменённые</label>
     <span class="grow"></span>
+    <span class="muted" style="font-size:12.5px;">Найдено: ${rows.length}</span>
     ${canEdit() ? '<button class="btn primary" onclick="chooseOp()">+ Операция</button>' : ''}
   </div>
   <div class="tbl-wrap"><table><thead><tr><th>Дата</th><th>Операция</th><th>Кому / по чему</th><th class="num">Списано</th><th class="num">Получено</th><th>Потери</th><th></th></tr></thead>
