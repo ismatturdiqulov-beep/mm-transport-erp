@@ -1695,7 +1695,7 @@ function opParams(op) {
   const p = { op_date: val('op_date'), note: valOrNull('note') };
   const money = (k) => { const s = val(k); if (!s) return null; const n = parseMoney(s); return Number.isNaN(n) ? NaN : n; };
   p.kind = { via_counterparty: 'transfer', exchange: 'transfer' }[op] || op;
-  if (op === 'via_counterparty') p.from_wallet = 'rs';
+  if (op === 'via_counterparty' || op === 'cash_withdrawal') p.from_wallet = 'rs'; // снятие по чеку — всегда с Р/С (в форме поля «откуда» нет)
   if (op === 'hold') { p.kind = 'transfer'; p.from_wallet = 'rs'; p.to_wallet = 'hold_uzs'; }
   for (const k of ['from_wallet', 'to_wallet', 'carrier_id', 'trip_id', 'request_id', 'partner_key', 'counterparty']) {
     const el = document.getElementById('f_' + k); if (el && el.value) p[k] = el.value.trim();
